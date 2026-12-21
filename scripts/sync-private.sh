@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Commit local-only files (ignored by git) to the orphan branch "private" and push it
-# to the "forgejo" remote. The working tree and the normal index are not touched.
-# Usage: scripts/sync-private.sh [--pull]
-#   --pull  restore the private files from forgejo/private into the working tree
+# Keep local-only files (ignored by git) on the orphan branch "private" of the "forgejo" remote.
+# The working tree and the normal index are not touched except for the private files.
+#
+# Usage:
+#   scripts/sync-private.sh --pull [--force]   replace the local private files with forgejo/private
+#   scripts/sync-private.sh                    push the local private files to forgejo/private
+#
+# Pull before editing and push after. A push is refused when forgejo/private moved since the
+# last pull or push from this checkout. A pull is refused when local private files have changes
+# that were never pushed; --force discards them.
 set -euo pipefail
 
 remote=forgejo
@@ -11,45 +17,64 @@ paths=(AGENTS.md CLAUDE.md AGENTS.local.md CLAUDE.local.md ROADMAP.md docs/local
 
 cd "$(git rev-parse --show-toplevel)"
 git remote get-url "$remote" >/dev/null
-
-if [[ ${1:-} == --pull ]]; then
-	git fetch -q "$remote" "$branch"
-	git archive "$remote/$branch" | tar -x -k -f - || {
-		echo "sync-private: some files already exist locally and were kept" >&2
-	}
-	exit 0
-fi
-
-existing=()
-for p in "${paths[@]}"; do
-	[[ -e $p || -L $p ]] && existing+=("$p")
-done
-if ((${#existing[@]} == 0)); then
-	echo "sync-private: no private files found" >&2
-	exit 1
-fi
+base_file="$(git rev-parse --git-dir)/private-sync-base"
+base=$(cat "$base_file" 2>/dev/null || true)
 
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
 rm -f "$index"
 
-# Start from the remote tree so files that exist only on another host are kept.
-# Local copies win for files present here; deletions are not propagated.
-parent=()
-if git fetch -q "$remote" "$branch" 2>/dev/null; then
-	git update-ref "refs/heads/$branch" "$remote/$branch"
-	GIT_INDEX_FILE=$index git read-tree "$branch"
-	parent=(-p "$branch")
-fi
-GIT_INDEX_FILE=$index git add -f -- "${existing[@]}"
-tree=$(GIT_INDEX_FILE=$index git write-tree)
+local_tree() {
+	rm -f "$index"
+	local existing=()
+	for p in "${paths[@]}"; do
+		if [[ -e $p || -L $p ]]; then existing+=("$p"); fi
+	done
+	if ((${#existing[@]})); then
+		GIT_INDEX_FILE=$index git add -f -- "${existing[@]}"
+	fi
+	GIT_INDEX_FILE=$index git write-tree
+}
 
-if ((${#parent[@]})) && [[ $(git rev-parse "$branch^{tree}") == "$tree" ]]; then
+remote_head=""
+if git fetch -q "$remote" "$branch" 2>/dev/null; then
+	remote_head=$(git rev-parse "$remote/$branch")
+fi
+
+if [[ ${1:-} == --pull ]]; then
+	[[ -n $remote_head ]] || { echo "sync-private: $remote/$branch does not exist" >&2; exit 1; }
+	if [[ ${2:-} != --force ]]; then
+		current=$(local_tree)
+		empty=$(git hash-object -t tree /dev/null)
+		known=${base:-$remote_head}
+		if [[ $current != "$empty" ]] &&
+			[[ $current != "$(git rev-parse "$known^{tree}")" ]] &&
+			[[ $current != "$(git rev-parse "$remote_head^{tree}")" ]]; then
+			echo "sync-private: local private files have unpushed changes; push them or use --pull --force" >&2
+			exit 1
+		fi
+	fi
+	for p in "${paths[@]}"; do rm -rf -- "$p"; done
+	git archive "$remote_head" | tar -x -f -
+	echo "$remote_head" >"$base_file"
+	echo "sync-private: pulled ${remote_head:0:12}"
+	exit 0
+fi
+
+if [[ -n $remote_head && $remote_head != "$base" ]]; then
+	echo "sync-private: $remote/$branch moved since this checkout last synced; run --pull first" >&2
+	exit 1
+fi
+
+tree=$(local_tree)
+if [[ -n $remote_head && $(git rev-parse "$remote_head^{tree}") == "$tree" ]]; then
 	echo "sync-private: nothing changed"
 	exit 0
 fi
 
+parent=()
+[[ -n $remote_head ]] && parent=(-p "$remote_head")
 commit=$(git commit-tree "$tree" "${parent[@]}" -m "sync private files")
-git update-ref "refs/heads/$branch" "$commit"
-git push -q "$remote" "refs/heads/$branch:refs/heads/$branch"
-echo "sync-private: pushed $branch at ${commit:0:12}"
+git push -q "$remote" "$commit:refs/heads/$branch"
+echo "$commit" >"$base_file"
+echo "sync-private: pushed ${commit:0:12}"
