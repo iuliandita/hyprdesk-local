@@ -198,3 +198,56 @@ def test_incremental_capture_updates_frame():
         launcher.capture(ours, 2, 1, frame)
         assert theirs.recv(10)[:2] == b"\x03\x01"
     assert frame == bytearray(4) + bytearray([9] * 4)
+
+
+def test_mcp_protocol():
+    init = launcher.mcp_reply(
+        {"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {}, ""
+    )
+    assert init["protocolVersion"] == "2025-06-18" and "tools" in init["capabilities"]
+    tools = launcher.mcp_reply({"method": "tools/list"}, {}, "")["tools"]
+    assert {t["name"] for t in tools} == set(launcher.MCP_TOOLS)
+    with pytest.raises(LookupError):
+        launcher.mcp_reply({"method": "resources/list"}, {}, "")
+    bad = launcher.mcp_reply(
+        {"method": "tools/call", "params": {"name": "click", "arguments": {}}}, {}, ""
+    )
+    assert bad["isError"]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "tail"),
+    [
+        (
+            "click",
+            {"x": 5, "y": 6, "double": True},
+            ["--button", "left", "--double", "--", "5", "6"],
+        ),
+        ("type", {"text": "-rf"}, ["--", "-rf"]),
+        ("key", {"keys": ["ctrl+l", "Return"]}, ["--", "ctrl+l", "Return"]),
+        (
+            "launch",
+            {"command": ["foot", "-e", "top"]},
+            ["--timeout", "15", "--", "foot", "-e", "top"],
+        ),
+        (
+            "scroll",
+            {"x": 1, "y": 2, "direction": "down"},
+            ["--amount", "3", "--", "1", "2", "down"],
+        ),
+    ],
+)
+def test_mcp_call_arguments(monkeypatch, name, arguments, tail):
+    seen = []
+    monkeypatch.setattr(launcher, "mcp_session", lambda state, size: "/run/s")
+
+    def run(argv, **kwargs):
+        seen.append(argv[2:])
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    reply = launcher.mcp_reply(
+        {"method": "tools/call", "params": {"name": name, "arguments": arguments}}, {}, ""
+    )
+    assert "isError" not in reply
+    assert seen == [[name, "--session", "/run/s", *tail]]

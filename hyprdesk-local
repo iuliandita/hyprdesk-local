@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import codecs
+import ctypes
 import json
 import os
 import re
@@ -87,7 +89,19 @@ def parse_args(argv=None):
         "--timeout", type=positive, default=15, help="seconds to wait for its window (default 15)"
     )
     launch.epilog = "prints the new window as JSON; fails if it opens on another output"
+    server = commands.add_parser(
+        "mcp",
+        help="serve an agent desktop to an MCP client over stdio",
+        description="Serve MCP tools on stdin and stdout. The first tool call creates a new "
+        "headless output with input enabled; registering this server is the opt-in. It never "
+        "shares an existing output, and it closes the session when the client disconnects.",
+    )
+    server.add_argument(
+        "--size", default="1280x800", metavar="WxH", help="agent desktop size (default 1280x800)"
+    )
     args = parser.parse_args(argv)
+    if args.command == "mcp" and not re.fullmatch(r"[1-9]\d{2,4}x[1-9]\d{2,4}", args.size):
+        parser.error("--size takes a size like 1280x800")
     if args.command == "share":
         if args.headless is not None and not re.fullmatch(
             r"[1-9]\d{2,4}x[1-9]\d{2,4}", args.headless
@@ -392,6 +406,11 @@ def share(args, novnc):
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             old_handlers[sig] = signal.signal(sig, handle_stop)
+        if parent := os.environ.pop("HYPRDESK_PARENT", None):
+            # started by the MCP server: stop with it, even if it is killed (PR_SET_PDEATHSIG)
+            ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)
+            if str(os.getppid()) != parent:
+                return 0
         directory = Path(tempfile.mkdtemp(prefix="hyprdesk.", dir=os.environ["XDG_RUNTIME_DIR"]))
         if args.headless is not None:
             focused = focused_output()
@@ -812,6 +831,244 @@ def client(args):
     return 0
 
 
+MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+POINT = {"x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0}}
+MCP_TOOLS = {
+    "screenshot": (
+        (
+            "See the agent desktop: a virtual monitor of its own, separate from the user's "
+            "screens. Coordinates for the other tools are pixels of this image."
+        ),
+        {},
+        [],
+    ),
+    "click": (
+        "Click at a point. Also gives keyboard focus to the window under it.",
+        {
+            **POINT,
+            "button": {"enum": list(BUTTONS)},
+            "double": {"type": "boolean"},
+        },
+        ["x", "y"],
+    ),
+    "move": ("Move the pointer to a point, for example to hover.", POINT, ["x", "y"]),
+    "drag": (
+        "Drag with the left button from one point to another.",
+        {n: {"type": "integer", "minimum": 0} for n in ("x1", "y1", "x2", "y2")},
+        ["x1", "y1", "x2", "y2"],
+    ),
+    "scroll": (
+        "Scroll the wheel over a point.",
+        {
+            **POINT,
+            "direction": {"enum": ["up", "down", "left", "right"]},
+            "amount": {"type": "integer", "minimum": 1, "description": "wheel steps, default 3"},
+        },
+        ["x", "y", "direction"],
+    ),
+    "type": (
+        (
+            "Type printable ASCII into the focused window; \\n presses Return. Refused unless a "
+            "window on the agent desktop has keyboard focus: click it first."
+        ),
+        {"text": {"type": "string"}},
+        ["text"],
+    ),
+    "key": (
+        (
+            "Press keys or combos in order, such as ctrl+l, Return, Escape, alt+f4, super+q. "
+            "Refused unless a window on the agent desktop has keyboard focus: click it first."
+        ),
+        {"keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
+        ["keys"],
+    ),
+    "launch": (
+        (
+            "Start a program on the agent desktop and wait for its window. It does not get "
+            "keyboard focus until you click it."
+        ),
+        {
+            "command": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "description": 'program and arguments, such as ["firefox", "https://example.com"]',
+            },
+            "timeout": {"type": "integer", "minimum": 1, "description": "seconds, default 15"},
+        },
+        ["command"],
+    ),
+    "stop": (
+        (
+            "Close the agent desktop. Its windows move to the user's monitors, so close them "
+            "first. The next tool call starts a new, empty one."
+        ),
+        {},
+        [],
+    ),
+}
+
+
+def find_hyprland():
+    # agents are often started outside the Hyprland session, without its environment
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and os.environ.get("WAYLAND_DISPLAY"):
+        return
+    found = []
+    for lock in Path(os.environ["XDG_RUNTIME_DIR"]).glob("hypr/*/hyprland.lock"):
+        try:
+            pid, display = lock.read_text().split()[:2]
+            os.kill(int(pid), 0)
+        except (OSError, ValueError):
+            continue
+        found.append((lock.parent.name, display))
+    if len(found) != 1:
+        raise ValueError(f"expected one running Hyprland, found {len(found)}")
+    os.environ["HYPRLAND_INSTANCE_SIGNATURE"], os.environ["WAYLAND_DISPLAY"] = found[0]
+
+
+def mcp_session(state, size):
+    share = state.get("share")
+    if share is not None and share.poll() is None:
+        return state["session"]
+    if share is not None:
+        state.clear()
+    command = [sys.executable, __file__, "share", "--headless", size, "--allow-input"]
+    share = subprocess.Popen(
+        [*command, "--confirm", "headless", "--json"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        env={**os.environ, "HYPRDESK_PARENT": str(os.getpid())},
+    )
+    errors = []
+    threading.Thread(target=lambda: errors.extend(share.stderr), daemon=True).start()
+    if not select.select([share.stdout], [], [], 20)[0] or not (line := share.stdout.readline()):
+        stop_share(share)
+        raise RuntimeError("the agent desktop did not start: " + "".join(errors[-5:]).strip())
+    state.update(share=share, session=json.loads(line)["session"])
+    return state["session"]
+
+
+def stop_share(share):
+    if share.poll() is None:
+        share.send_signal(signal.SIGINT)
+        try:
+            share.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            share.kill()
+            share.wait()
+
+
+def mcp_call(state, size, name, params):
+    if name == "stop":
+        if state.get("share") is not None:
+            stop_share(state["share"])
+            state.clear()
+        return [{"type": "text", "text": "agent desktop closed"}]
+    options, values = [], []
+    if name in ("click", "move", "scroll"):
+        values = [params["x"], params["y"]]
+    if name == "click":
+        options = ["--button", params.get("button", "left")] + ["--double"] * bool(
+            params.get("double")
+        )
+    elif name == "drag":
+        values = [params[n] for n in ("x1", "y1", "x2", "y2")]
+    elif name == "scroll":
+        options = ["--amount", params.get("amount", 3)]
+        values.append(params["direction"])
+    elif name == "type":
+        values = [params["text"]]
+    elif name == "key":
+        values = list(params["keys"])
+    elif name == "launch":
+        options = ["--timeout", params.get("timeout", 15)]
+        values = list(params["command"])
+    elif name == "screenshot":
+        values = ["-"]
+    session = mcp_session(state, size)
+    result = subprocess.run(
+        [sys.executable, __file__, name, "--session", session]
+        + [str(v) for v in [*options, "--", *values]],
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0:
+        message = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(message.removeprefix("hyprdesk-local: ") or f"{name} failed")
+    if name == "screenshot":
+        width, height = struct.unpack(">II", result.stdout[16:24])
+        return [
+            {
+                "type": "image",
+                "data": base64.b64encode(result.stdout).decode(),
+                "mimeType": "image/png",
+            },
+            {"type": "text", "text": f"{width}x{height}"},
+        ]
+    return [{"type": "text", "text": result.stdout.decode().strip() or "done"}]
+
+
+def mcp_reply(message, state, size):
+    method, params = message.get("method"), message.get("params") or {}
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        return {
+            "protocolVersion": asked if asked in MCP_VERSIONS else MCP_VERSIONS[0],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "hyprdesk-local", "version": "0.1.0"},
+            "instructions": "Tools for an agent desktop: a virtual Hyprland monitor that is "
+            "created on first use and is separate from the user's screens. Take a screenshot, "
+            "act, then take another to check the result.",
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        tools = []
+        for name, (description, properties, required) in MCP_TOOLS.items():
+            schema = {"type": "object", "properties": properties, "required": required}
+            tools.append({"name": name, "description": description, "inputSchema": schema})
+        return {"tools": tools}
+    if method == "tools/call":
+        name = params.get("name")
+        if name not in MCP_TOOLS:
+            raise LookupError(f"unknown tool {name!r}")
+        try:
+            content = mcp_call(state, size, name, params.get("arguments") or {})
+        except (KeyError, TypeError) as exc:
+            return {"content": [{"type": "text", "text": f"bad arguments: {exc}"}], "isError": True}
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+        return {"content": content}
+    raise LookupError(f"method {method!r} not found")
+
+
+def mcp(args):
+    find_hyprland()
+    state = {}
+    try:
+        for line in sys.stdin:
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(message, dict) or "id" not in message or "method" not in message:
+                continue
+            reply = {"jsonrpc": "2.0", "id": message["id"]}
+            try:
+                reply["result"] = mcp_reply(message, state, args.size)
+            except LookupError as exc:
+                reply["error"] = {"code": -32601, "message": str(exc)}
+            print(json.dumps(reply), flush=True)
+    finally:
+        if state.get("share") is not None:
+            stop_share(state["share"])
+    return 0
+
+
 def main(argv=None):
     args = parse_args(argv)
     try:
@@ -835,6 +1092,8 @@ def main(argv=None):
             for session in sessions():
                 print(json.dumps(session))
             return 0
+        if args.command == "mcp":
+            return mcp(args)
         if args.command != "share":
             return client(args)
         for command in ("wayvnc", "websockify"):

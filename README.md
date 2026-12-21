@@ -80,6 +80,17 @@ hyprdesk-local type 'hello'
 
 When a headless session stops, Hyprland moves the windows left on its workspace to one of your monitors.
 
+### MCP server
+
+`hyprdesk-local mcp` gives an MCP client (Claude Code, Codex, the ChatGPT desktop app's Codex, OpenCode, and others) an agent desktop over stdio. The tools are `screenshot` (returns the PNG as an image), `click`, `move`, `drag`, `scroll`, `type`, `key`, `launch`, and `stop`. The first tool call creates a new headless output (1280x800 by default; `--size WxH` to change), with input enabled. Registering the server is that opt-in: it never shares an existing output. The session stops when the client disconnects or the server is killed.
+
+```sh
+claude mcp add --scope user hyprdesk -- hyprdesk-local mcp
+codex mcp add hyprdesk -- hyprdesk-local mcp
+```
+
+Use the absolute path to `hyprdesk-local` if the client does not have `~/.local/bin` on its `PATH`. If the client was started outside the Hyprland session, without `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE`, the server finds the running Hyprland on its own, as long as there is only one.
+
 To use the browser view from another machine, forward the port over SSH with the same local port, since the page checks its own origin: `ssh -L PORT:127.0.0.1:PORT HOST`.
 
 ## How the session is protected
