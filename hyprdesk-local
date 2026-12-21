@@ -98,6 +98,7 @@ def parse_args(argv=None):
 
 
 BUTTONS = {"left": 1, "middle": 2, "right": 4}
+IDLE_AFTER = 30
 WHEEL = {"up": 8, "down": 16, "left": 32, "right": 64}
 KEYSYMS = {
     "return": 0xFF0D,
@@ -410,6 +411,7 @@ def share(args, novnc):
         threading.Thread(
             target=watch_output, args=(messages, output, handle_output_lost), daemon=True
         ).start()
+        (directory / "active").touch()
         threading.Thread(target=keep_fresh, args=(directory,), daemon=True).start()
         processes.append(
             subprocess.Popen(
@@ -566,7 +568,9 @@ def capture(sock, width, height, frame=None):
 
 def keep_fresh(directory):
     # wayvnc captures only while a client asks for frames, and a new connection first gets the
-    # frame kept from the last one; a quiet viewer keeps that frame current for agent commands
+    # frame kept from the last one; a quiet viewer keeps that frame current for agent commands.
+    # It pauses when no command ran for a while, so an idle session costs no capture work.
+    active, fresh = Path(directory) / "active", Path(directory) / "fresh"
     try:
         sock, width, height = rfb_connect(directory)
     except (OSError, RuntimeError):
@@ -576,10 +580,32 @@ def keep_fresh(directory):
         frame = None
         try:
             while True:
+                if time.time() - active.stat().st_mtime > IDLE_AFTER:
+                    time.sleep(0.2)
+                    continue
                 width, height, frame = capture(sock, width, height, frame)
+                fresh.touch()
                 time.sleep(0.2)
         except (OSError, RuntimeError):
             pass
+
+
+def wake(directory, wait):
+    active, fresh = Path(directory) / "active", Path(directory) / "fresh"
+    try:
+        idle = time.time() - active.stat().st_mtime > IDLE_AFTER
+    except OSError:
+        idle = True
+    start = time.time()
+    active.touch()
+    if idle and wait:
+        # give the background viewer a moment to pull in what changed while it was paused;
+        # if nothing arrives, the screen did not change and the kept frame is current
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            if fresh.exists() and fresh.stat().st_mtime >= start:
+                break
+            time.sleep(0.05)
 
 
 def png(width, height, frame):
@@ -681,6 +707,7 @@ def client(args):
     session = find_session(args.session)
     if args.command != "screenshot" and not session["input"]:
         raise ValueError("this session is view-only; start it with --allow-input")
+    wake(session["session"], wait=args.command == "screenshot")
     if args.command == "launch":
         launch_program(session["output"], args.program, args.timeout)
         return 0
