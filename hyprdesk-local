@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import argparse
+import array
 import base64
 import codecs
 import ctypes
 import json
+import operator
 import os
 import re
 import secrets
@@ -55,6 +57,15 @@ def parse_args(argv=None):
     shot.add_argument(
         "file", help="PNG path (then prints a JSON line with the size), or - for PNG on stdout"
     )
+    shot.add_argument(
+        "--region", type=region, metavar="X,Y,W,H", help="only this rectangle of the output"
+    )
+    shot.add_argument(
+        "--fit",
+        type=dimensions,
+        metavar="WxH",
+        help="shrink to fit this box; the JSON line gives the scale back to output pixels",
+    )
     move = add_client(commands, "move", "move the pointer")
     click = add_client(commands, "click", "click at a point")
     for cmd in (move, click):
@@ -91,13 +102,20 @@ def parse_args(argv=None):
     launch.epilog = "prints the new window as JSON; fails if it opens on another output"
     server = commands.add_parser(
         "mcp",
-        help="serve an agent desktop to an MCP client over stdio",
-        description="Serve MCP tools on stdin and stdout. The first tool call creates a new "
-        "headless output with input enabled; registering this server is the opt-in. It never "
-        "shares an existing output, and it closes the session when the client disconnects.",
+        help="serve screens to an MCP client over stdio",
+        description="Serve MCP tools on stdin and stdout, with input enabled; registering this "
+        "server is the opt-in. By default the first tool call creates a new headless output, "
+        "the agent screen. With --output, agents get those existing outputs instead, shared "
+        "with you. Sharing stops when the client disconnects.",
     )
     server.add_argument(
-        "--size", default="1280x800", metavar="WxH", help="agent desktop size (default 1280x800)"
+        "--size", default="1280x800", metavar="WxH", help="agent screen size (default 1280x800)"
+    )
+    server.add_argument(
+        "--output",
+        action="append",
+        metavar="NAME",
+        help="let agents see and control this existing output; repeat for more",
     )
     args = parser.parse_args(argv)
     if args.command == "mcp" and not re.fullmatch(r"[1-9]\d{2,4}x[1-9]\d{2,4}", args.size):
@@ -156,6 +174,22 @@ def positive(value):
     if number < 1:
         raise argparse.ArgumentTypeError("must be 1 or more")
     return number
+
+
+def dimensions(value):
+    if not re.fullmatch(r"[1-9]\d{1,4}x[1-9]\d{1,4}", value):
+        raise argparse.ArgumentTypeError("takes a size like 1280x800")
+    return tuple(int(n) for n in value.split("x"))
+
+
+def region(value):
+    numbers = value.split(",")
+    if len(numbers) != 4 or not all(n.isdigit() for n in numbers):
+        raise argparse.ArgumentTypeError("takes X,Y,WIDTH,HEIGHT in pixels")
+    x, y, width, height = (int(n) for n in numbers)
+    if not width or not height:
+        raise argparse.ArgumentTypeError("width and height must be 1 or more")
+    return x, y, width, height
 
 
 def outputs():
@@ -658,6 +692,26 @@ def wake(directory, wait):
         time.sleep(0.05)
 
 
+def crop(width, frame, x, y, w, h):
+    rows = (frame[((y + r) * width + x) * 4 : ((y + r) * width + x + w) * 4] for r in range(h))
+    return bytearray(b"".join(rows))
+
+
+def shrink(width, height, frame, box):
+    # nearest-neighbour, which keeps it fast in pure Python
+    factor = max(width / box[0], height / box[1], 1)
+    if factor == 1:
+        return width, height, frame, 1
+    w, h = max(2, round(width / factor)), max(1, round(height / factor))
+    pixels = memoryview(frame).cast("I")
+    pick = operator.itemgetter(*(i * width // w for i in range(w)))
+    out = array.array("I")
+    for r in range(h):
+        start = r * height // h * width
+        out.extend(pick(pixels[start : start + width]))
+    return w, h, bytearray(out.tobytes()), width / w
+
+
 def png(width, height, frame):
     rgb = bytearray(width * height * 3)
     rgb[0::3], rgb[1::3], rgb[2::3] = frame[2::4], frame[1::4], frame[0::4]
@@ -836,12 +890,22 @@ def act(args, session, symbols):
             # the first update on a new connection can be the frame cached for the last client
             width, height, _ = capture(sock, width, height)
             width, height, frame = capture(sock, width, height)
+            if args.region:
+                x, y, w, h = args.region
+                if x + w > width or y + h > height:
+                    raise ValueError(f"region is outside the {width}x{height} screen")
+                frame = crop(width, frame, *args.region)
+                width, height = w, h
+            scale = 1
+            if args.fit:
+                width, height, frame, scale = shrink(width, height, frame, args.fit)
             data = png(width, height, frame)
             if args.file == "-":
                 sys.stdout.buffer.write(data)
             else:
                 Path(args.file).write_bytes(data)
-                print(json.dumps({"file": args.file, "width": width, "height": height}))
+                info = {"file": args.file, "width": width, "height": height, "scale": scale}
+                print(json.dumps(info))
             return 0
         if args.command in ("move", "click", "scroll"):
             pointer(sock, args.x, args.y)
@@ -868,11 +932,14 @@ def act(args, session, symbols):
                 time.sleep(0.01)
             pointer(sock, args.x2, args.y2)
         elif keys:
-            # focus can move while connecting or between combos; check again right before
+            # focus can move at any moment, for example when the user clicks; check before
+            # every key so nothing lands in their window
+            target = active_window().get("address") if keyboard_on(session["output"]) else None
             for i, group in enumerate(symbols):
-                if (i == 0 or args.command == "key") and not keyboard_on(session["output"]):
+                if target is None or active_window().get("address") != target:
                     capture(sock, width, height)
-                    raise ValueError(unfocused)
+                    unit = "characters" if args.command == "type" else "keys"
+                    raise ValueError(f"{unfocused} after {i} of {len(symbols)} {unit}")
                 press(sock, group)
         # a round trip makes sure the server read every event before the socket closes
         capture(sock, width, height)
@@ -880,14 +947,26 @@ def act(args, session, symbols):
 
 
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+# screenshots are scaled to fit this box: larger images are shrunk by the models anyway,
+# which throws their click coordinates off
+MCP_FIT = (1280, 800)
 POINT = {"x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0}}
 MCP_TOOLS = {
     "screenshot": (
         (
-            "See the agent desktop: a virtual monitor of its own, separate from the user's "
-            "screens. Coordinates for the other tools are pixels of this image."
+            "See a screen. Coordinates for the other tools are pixels of this image. With "
+            "region, zoom into that rectangle (in the same pixels) to read small text; the "
+            "zoomed image is for reading only."
         ),
-        {},
+        {
+            "region": {
+                "type": "object",
+                "properties": {
+                    k: {"type": "integer", "minimum": 0} for k in ("x", "y", "width", "height")
+                },
+                "required": ["x", "y", "width", "height"],
+            }
+        },
         [],
     ),
     "click": (
@@ -916,8 +995,8 @@ MCP_TOOLS = {
     ),
     "type": (
         (
-            "Type printable ASCII into the agent desktop window you last clicked or launched; "
-            "\\n presses Return."
+            "Type printable ASCII into the window on this screen you last clicked or launched; "
+            "\\n presses Return. Stops and says how much was typed if focus moves away."
         ),
         {"text": {"type": "string"}},
         ["text"],
@@ -925,34 +1004,43 @@ MCP_TOOLS = {
     "key": (
         (
             "Press keys or combos in order, such as ctrl+l, Return, Escape, alt+f4, in the "
-            "agent desktop window you last clicked or launched."
+            "window on this screen you last clicked or launched."
         ),
         {"keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
         ["keys"],
     ),
     "launch": (
         (
-            "Start a program on the agent desktop and wait for its window; returns its position "
-            "in screenshot pixels. Programs that keep one instance per user, such as browsers, "
-            "may join the user's running copy and open on their screen instead: start them with "
-            "a separate profile, for example firefox --new-instance --profile DIR or chromium "
-            "--user-data-dir=DIR, with DIR a new empty directory."
+            "Start a program on this screen and wait for its window; returns its position in "
+            "screenshot pixels. Programs that keep one instance per user, such as browsers, "
+            "may join the user's running copy and open elsewhere: start them with a separate "
+            "profile, for example firefox --no-remote --profile DIR or chromium "
+            "--user-data-dir=DIR, with DIR a new empty directory. A new profile may show a "
+            "first-run wizard."
         ),
         {
             "command": {
                 "type": "array",
                 "items": {"type": "string"},
                 "minItems": 1,
-                "description": 'program and arguments, such as ["firefox", "https://example.com"]',
+                "description": 'program and arguments, such as ["foot"]',
             },
             "timeout": {"type": "integer", "minimum": 1, "description": "seconds, default 15"},
         },
         ["command"],
     ),
+    "live_view": (
+        (
+            "Get a localhost URL with a live view of this screen, for a browser you control. "
+            "Whoever opens it can also send input."
+        ),
+        {},
+        [],
+    ),
     "stop": (
         (
-            "Close the agent desktop. Its windows move to the user's monitors, so close them "
-            "first. The next tool call starts a new, empty one."
+            "Stop sharing this screen. On the agent desktop this also closes the windows you "
+            "launched there. The next tool call starts sharing again."
         ),
         {},
         [],
@@ -977,15 +1065,17 @@ def find_hyprland():
     os.environ["HYPRLAND_INSTANCE_SIGNATURE"], os.environ["WAYLAND_DISPLAY"] = found[0]
 
 
-def mcp_session(state, size):
-    share = state.get("share")
+def mcp_screen(screens, name, size):
+    screen = screens[name]
+    share = screen.get("share")
     if share is not None and share.poll() is None:
-        return state["session"]
-    if share is not None:
-        state.clear()
-    command = [sys.executable, __file__, "share", "--headless", size, "--allow-input"]
+        return screen
+    screen.clear()
+    target = ["--headless", size, "--confirm", "headless"]
+    if name != "agent":
+        target = ["--output", name, "--confirm", name]
     share = subprocess.Popen(
-        [*command, "--confirm", "headless", "--json"],
+        [sys.executable, __file__, "share", *target, "--allow-input", "--json"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -997,9 +1087,10 @@ def mcp_session(state, size):
     threading.Thread(target=lambda: errors.extend(share.stderr), daemon=True).start()
     if not select.select([share.stdout], [], [], 20)[0] or not (line := share.stdout.readline()):
         stop_share(share)
-        raise RuntimeError("the agent desktop did not start: " + "".join(errors[-5:]).strip())
-    state.update(share=share, session=json.loads(line)["session"])
-    return state["session"]
+        raise RuntimeError(f"could not share {name}: " + "".join(errors[-5:]).strip())
+    info = json.loads(line)
+    screen.update(share=share, session=info["session"], url=info["url"], launched=set())
+    return screen
 
 
 def stop_share(share):
@@ -1012,21 +1103,92 @@ def stop_share(share):
             share.wait()
 
 
-def mcp_call(state, size, name, params):
+def stop_screen(screen):
+    if screen.get("share") is None:
+        return
+    # windows left on a headless output move to the user's monitors when it goes away
+    for address in screen["launched"] & {c["address"] for c in clients()}:
+        try:
+            hyprctl_classic_or_lua(
+                ("dispatch", "closewindow", f"address:{address}"),
+                f"hl.dispatch(hl.dsp.window.close({{window = {lua('address:' + address)}}}))",
+            )
+        except (RuntimeError, ValueError):
+            pass
+    deadline = time.monotonic() + 3
+    while screen["launched"] & {c["address"] for c in clients()}:
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    stop_share(screen["share"])
+    screen.clear()
+
+
+def run_client(screen, name, options=(), values=()):
+    result = subprocess.run(
+        [sys.executable, __file__, name, "--session", screen["session"]]
+        + [str(v) for v in [*options, "--", *values]],
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0:
+        message = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(message.removeprefix("hyprdesk-local: ") or f"{name} failed")
+    return result.stdout.decode().strip()
+
+
+def mcp_screenshot(screen, region=None):
+    path = Path(screen["session"]) / "mcp.png"
+    options = ["--fit", "{}x{}".format(*MCP_FIT)]
+    if region is not None:
+        scale = screen["scale"]
+        box = [round(region[k] * scale) for k in ("x", "y", "width", "height")]
+        options += ["--region", ",".join(map(str, box))]
+    try:
+        info = json.loads(run_client(screen, "screenshot", options, [path]))
+        data = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    if region is None:
+        screen["scale"] = info["scale"]
+    return info, data
+
+
+def mcp_call(screens, size, name, params):
+    screen_name = params.get("screen", next(iter(screens)))
+    if screen_name not in screens:
+        raise ValueError(f"unknown screen {screen_name!r}; screens: {', '.join(screens)}")
     if name == "stop":
-        if state.get("share") is not None:
-            stop_share(state["share"])
-            state.clear()
-        return [{"type": "text", "text": "agent desktop closed"}]
+        if screen_name == "agent":
+            stop_screen(screens[screen_name])
+        elif screens[screen_name].get("share") is not None:
+            stop_share(screens[screen_name]["share"])
+            screens[screen_name].clear()
+        return [{"type": "text", "text": f"stopped sharing {screen_name}"}]
+    screen = mcp_screen(screens, screen_name, size)
+    if name == "live_view":
+        return [{"type": "text", "text": screen["url"]}]
+    if name == "screenshot" or "scale" not in screen:
+        info, data = mcp_screenshot(screen, params.get("region") if name == "screenshot" else None)
+        if name == "screenshot":
+            image = {"type": "image", "data": base64.b64encode(data).decode()}
+            size_text = f"{info['width']}x{info['height']}"
+            return [{**image, "mimeType": "image/png"}, {"type": "text", "text": size_text}]
+    scale = screen["scale"]
+
+    def point(*values):
+        return [round(v * scale) for v in values]
+
     options, values = [], []
     if name in ("click", "move", "scroll"):
-        values = [params["x"], params["y"]]
+        values = point(params["x"], params["y"])
     if name == "click":
         options = ["--button", params.get("button", "left")] + ["--double"] * bool(
             params.get("double")
         )
     elif name == "drag":
-        values = [params[n] for n in ("x1", "y1", "x2", "y2")]
+        values = point(*(params[n] for n in ("x1", "y1", "x2", "y2")))
     elif name == "scroll":
         options = ["--amount", params.get("amount", 3)]
         values.append(params["direction"])
@@ -1037,50 +1199,46 @@ def mcp_call(state, size, name, params):
     elif name == "launch":
         options = ["--timeout", params.get("timeout", 15)]
         values = list(params["command"])
-    elif name == "screenshot":
-        values = ["-"]
-    session = mcp_session(state, size)
-    result = subprocess.run(
-        [sys.executable, __file__, name, "--session", session]
-        + [str(v) for v in [*options, "--", *values]],
-        capture_output=True,
-        timeout=120,
-        check=False,
-    )
-    if result.returncode != 0:
-        message = result.stderr.decode(errors="replace").strip()
-        raise RuntimeError(message.removeprefix("hyprdesk-local: ") or f"{name} failed")
-    if name == "screenshot":
-        width, height = struct.unpack(">II", result.stdout[16:24])
-        return [
-            {
-                "type": "image",
-                "data": base64.b64encode(result.stdout).decode(),
-                "mimeType": "image/png",
-            },
-            {"type": "text", "text": f"{width}x{height}"},
-        ]
-    return [{"type": "text", "text": result.stdout.decode().strip() or "done"}]
+    output = run_client(screen, name, options, values)
+    if name == "launch":
+        window = json.loads(output)
+        screen["launched"].add(window["address"])
+        for key in ("x", "y", "width", "height"):
+            window[key] = round(window[key] / scale)
+        output = json.dumps(window)
+    return [{"type": "text", "text": output or "done"}]
 
 
-def mcp_reply(message, state, size):
+def mcp_reply(message, screens, size):
     method, params = message.get("method"), message.get("params") or {}
     if method == "initialize":
         asked = params.get("protocolVersion")
+        if list(screens) == ["agent"]:
+            about = (
+                "Tools for the agent screen: a virtual Hyprland monitor of your own, created on "
+                "first use and separate from the user's screens."
+            )
+        else:
+            about = (
+                f"Tools for the user's screens: {', '.join(screens)}. The user may be working "
+                "on them at the same time, and shares one pointer and keyboard focus with you."
+            )
         return {
             "protocolVersion": asked if asked in MCP_VERSIONS else MCP_VERSIONS[0],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "hyprdesk-local", "version": "0.1.0"},
-            "instructions": "Tools for an agent desktop: a virtual Hyprland monitor that is "
-            "created on first use and is separate from the user's screens. Take a screenshot, "
-            "act, then take another to check the result.",
+            "instructions": about + " Take a screenshot, act, then take another to check.",
         }
     if method == "ping":
         return {}
     if method == "tools/list":
+        choice = {
+            "screen": {"enum": list(screens), "description": f"default {next(iter(screens))}"}
+        }
         tools = []
         for name, (description, properties, required) in MCP_TOOLS.items():
-            schema = {"type": "object", "properties": properties, "required": required}
+            schema = {"type": "object", "properties": {**properties, **choice}}
+            schema["required"] = required
             tools.append({"name": name, "description": description, "inputSchema": schema})
         return {"tools": tools}
     if method == "tools/call":
@@ -1088,7 +1246,7 @@ def mcp_reply(message, state, size):
         if name not in MCP_TOOLS:
             raise LookupError(f"unknown tool {name!r}")
         try:
-            content = mcp_call(state, size, name, params.get("arguments") or {})
+            content = mcp_call(screens, size, name, params.get("arguments") or {})
         except (KeyError, TypeError) as exc:
             return {"content": [{"type": "text", "text": f"bad arguments: {exc}"}], "isError": True}
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -1099,7 +1257,12 @@ def mcp_reply(message, state, size):
 
 def mcp(args):
     find_hyprland()
-    state = {}
+    if args.output:
+        names = {m["name"] for m in outputs()}
+        unknown = [name for name in args.output if name not in names]
+        if unknown:
+            raise ValueError(f"unknown output {unknown[0]!r}; valid outputs: {', '.join(names)}")
+    screens = {name: {} for name in args.output or ["agent"]}
     try:
         for line in sys.stdin:
             try:
@@ -1110,13 +1273,19 @@ def mcp(args):
                 continue
             reply = {"jsonrpc": "2.0", "id": message["id"]}
             try:
-                reply["result"] = mcp_reply(message, state, args.size)
+                reply["result"] = mcp_reply(message, screens, args.size)
             except LookupError as exc:
                 reply["error"] = {"code": -32601, "message": str(exc)}
             print(json.dumps(reply), flush=True)
     finally:
-        if state.get("share") is not None:
-            stop_share(state["share"])
+        for name, screen in screens.items():
+            try:
+                if name == "agent":
+                    stop_screen(screen)
+                elif screen.get("share") is not None:
+                    stop_share(screen["share"])
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"hyprdesk-local: could not stop sharing {name}: {exc}", file=sys.stderr)
     return 0
 
 

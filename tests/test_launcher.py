@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 import os
 import socket
 import struct
@@ -201,18 +202,17 @@ def test_incremental_capture_updates_frame():
 
 
 def test_mcp_protocol():
-    init = launcher.mcp_reply(
-        {"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {}, ""
-    )
+    screens = {"agent": {}}
+    asked = {"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+    init = launcher.mcp_reply(asked, screens, "")
     assert init["protocolVersion"] == "2025-06-18" and "tools" in init["capabilities"]
-    tools = launcher.mcp_reply({"method": "tools/list"}, {}, "")["tools"]
+    tools = launcher.mcp_reply({"method": "tools/list"}, screens, "")["tools"]
     assert {t["name"] for t in tools} == set(launcher.MCP_TOOLS)
+    assert tools[0]["inputSchema"]["properties"]["screen"]["enum"] == ["agent"]
     with pytest.raises(LookupError):
-        launcher.mcp_reply({"method": "resources/list"}, {}, "")
-    bad = launcher.mcp_reply(
-        {"method": "tools/call", "params": {"name": "click", "arguments": {}}}, {}, ""
-    )
-    assert bad["isError"]
+        launcher.mcp_reply({"method": "resources/list"}, screens, "")
+    call = {"method": "tools/call", "params": {"name": "click", "arguments": {"screen": "DP-1"}}}
+    assert launcher.mcp_reply(call, screens, "")["isError"]
 
 
 @pytest.mark.parametrize(
@@ -221,33 +221,50 @@ def test_mcp_protocol():
         (
             "click",
             {"x": 5, "y": 6, "double": True},
-            ["--button", "left", "--double", "--", "5", "6"],
+            ["--button", "left", "--double", "--", "10", "12"],
         ),
         ("type", {"text": "-rf"}, ["--", "-rf"]),
         ("key", {"keys": ["ctrl+l", "Return"]}, ["--", "ctrl+l", "Return"]),
+        (
+            "scroll",
+            {"x": 1, "y": 2, "direction": "down"},
+            ["--amount", "3", "--", "2", "4", "down"],
+        ),
         (
             "launch",
             {"command": ["foot", "-e", "top"]},
             ["--timeout", "15", "--", "foot", "-e", "top"],
         ),
-        (
-            "scroll",
-            {"x": 1, "y": 2, "direction": "down"},
-            ["--amount", "3", "--", "1", "2", "down"],
-        ),
     ],
 )
-def test_mcp_call_arguments(monkeypatch, name, arguments, tail):
+def test_mcp_call_scales_and_passes_arguments(monkeypatch, name, arguments, tail):
     seen = []
-    monkeypatch.setattr(launcher, "mcp_session", lambda state, size: "/run/s")
+    screen = {"session": "/run/s", "scale": 2, "launched": set()}
+    monkeypatch.setattr(launcher, "mcp_screen", lambda screens, name, size: screen)
+    window = {"address": "0x1", "x": 100, "y": 50, "width": 640, "height": 400}
 
     def run(argv, **kwargs):
         seen.append(argv[2:])
-        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        out = json.dumps(window).encode() if name == "launch" else b""
+        return SimpleNamespace(returncode=0, stdout=out, stderr=b"")
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
     reply = launcher.mcp_reply(
-        {"method": "tools/call", "params": {"name": name, "arguments": arguments}}, {}, ""
+        {"method": "tools/call", "params": {"name": name, "arguments": arguments}},
+        {"agent": {}},
+        "",
     )
     assert "isError" not in reply
     assert seen == [[name, "--session", "/run/s", *tail]]
+    if name == "launch":
+        assert json.loads(reply["content"][0]["text"])["width"] == 320
+        assert screen["launched"] == {"0x1"}
+
+
+def test_crop_and_shrink():
+    frame = bytearray(range(4 * 4 * 4))  # 4x4 pixels, pixel n holds bytes 4n..4n+3
+    assert launcher.crop(4, frame, 1, 2, 2, 1) == frame[36:44]
+    width, height, small, scale = launcher.shrink(4, 4, frame, (2, 2))
+    assert (width, height, scale) == (2, 2, 2)
+    assert small == frame[0:4] + frame[8:12] + frame[32:36] + frame[40:44]
+    assert launcher.shrink(4, 4, frame, (8, 8)) == (4, 4, frame, 1)

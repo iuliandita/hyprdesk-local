@@ -81,10 +81,16 @@ When a headless session stops, Hyprland moves the windows left on its workspace 
 
 ### MCP server
 
-`hyprdesk-local mcp` gives an MCP client (Claude Code, Codex, the ChatGPT desktop app's Codex, OpenCode, and others) an agent desktop over stdio. The tools are `screenshot` (returns the PNG as an image), `click`, `move`, `drag`, `scroll`, `type`, `key`, `launch`, and `stop`. The first tool call creates a new headless output (1280x800 by default; `--size WxH` to change), with input enabled. Registering the server is that opt-in: it never shares an existing output. The session stops when the client disconnects or the server is killed.
+`hyprdesk-local mcp` gives an MCP client (Claude Code, Codex, the ChatGPT desktop app's Codex, OpenCode, and others) computer use over stdio, with input enabled. Registering the server is the opt-in. Sharing stops when the client disconnects or the server is killed.
+
+- Without options, agents get the agent screen: a new headless output of their own (1280x800; `--size WxH` to change), created on the first tool call. Your monitors are not shared. When it stops, the windows the agent launched there are closed.
+- With `--output NAME` (repeatable), agents get those monitors of yours instead, shared with you: they see what you see and control the same pointer and keyboard focus. Every tool takes a `screen` argument to pick one.
+
+The tools are `screenshot` (the screen as an image; `region` zooms in to read small text), `click`, `move`, `drag`, `scroll`, `type`, `key`, `launch`, `live_view` (a localhost URL with a live view, for agents that control a browser), and `stop`. Screenshots larger than 1280x800 are scaled down to fit, because models shrink large images anyway and then misplace their clicks; coordinates in the tools are pixels of the scaled screenshot and are mapped back.
 
 ```sh
-claude mcp add --scope user hyprdesk -- hyprdesk-local mcp
+claude mcp add --scope user hyprdesk -- hyprdesk-local mcp                    # agent screen
+claude mcp add --scope user hyprdesk -- hyprdesk-local mcp --output DP-1      # your monitor
 codex mcp add hyprdesk -- hyprdesk-local mcp
 ```
 
