@@ -592,20 +592,20 @@ def keep_fresh(directory):
 
 def wake(directory, wait):
     active, fresh = Path(directory) / "active", Path(directory) / "fresh"
+    now = time.time()
     try:
-        idle = time.time() - active.stat().st_mtime > IDLE_AFTER
+        previous = active.stat().st_mtime
     except OSError:
-        idle = True
-    start = time.time()
+        previous = 0
     active.touch()
-    if idle and wait:
-        # give the background viewer a moment to pull in what changed while it was paused;
-        # if nothing arrives, the screen did not change and the kept frame is current
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline:
-            if fresh.exists() and fresh.stat().st_mtime >= start:
-                break
-            time.sleep(0.05)
+    # a screenshot wants a frame newer than the last command, or newer than now when the
+    # background viewer was paused; if none arrives the screen did not change
+    target = now if now - previous > IDLE_AFTER else previous
+    deadline = time.monotonic() + 0.6
+    while wait and time.monotonic() < deadline:
+        if fresh.exists() and fresh.stat().st_mtime >= target:
+            break
+        time.sleep(0.05)
 
 
 def png(width, height, frame):
