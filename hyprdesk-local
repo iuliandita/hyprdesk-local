@@ -49,7 +49,9 @@ def parse_args(argv=None):
     share.add_argument("--json", action="store_true", help="print the session as one JSON line")
     commands.add_parser("sessions", help="list running sessions as JSON")
     shot = add_client(commands, "screenshot", "save the shared output as a PNG")
-    shot.add_argument("file", help="PNG path, or - for stdout")
+    shot.add_argument(
+        "file", help="PNG path (then prints a JSON line with the size), or - for PNG on stdout"
+    )
     move = add_client(commands, "move", "move the pointer")
     click = add_client(commands, "click", "click at a point")
     for cmd in (move, click):
@@ -65,10 +67,19 @@ def parse_args(argv=None):
     scroll.add_argument("y", type=int)
     scroll.add_argument("direction", choices=("up", "down", "left", "right"))
     scroll.add_argument("--amount", type=positive, default=3, help="wheel steps (default 3)")
+    focus = "refused unless keyboard focus is on a window on the shared output"
     typing = add_client(commands, "type", "type printable ASCII text into the focused window")
-    typing.add_argument("text")
+    typing.add_argument("text", help="printable ASCII; \\n and \\t press Return and Tab")
+    typing.epilog = focus
     key = add_client(commands, "key", "press keys or combos such as ctrl+l, super+Return, Escape")
-    key.add_argument("combos", nargs="+")
+    key.add_argument(
+        "combos",
+        nargs="+",
+        help="a single character or one of: "
+        + ", ".join(k for k in KEYSYMS if not k.startswith("f"))
+        + ", f1-f12; join with + for combos",
+    )
+    key.epilog = focus
     launch = add_client(commands, "launch", "start a program on the shared output's workspace")
     launch.add_argument("program", nargs="+", help="program and arguments; put -- before them")
     args = parser.parse_args(argv)
@@ -169,9 +180,10 @@ def session_config(directory, token):
 
 
 def hyprctl(*args):
-    result = subprocess.run(["hyprctl", *args], capture_output=True, text=True, check=True)
-    if result.stdout.strip() not in ("", "ok"):
-        raise RuntimeError(f"hyprctl {' '.join(args)}: {result.stdout.strip()}")
+    result = subprocess.run(["hyprctl", *args], capture_output=True, text=True, check=False)
+    reply = result.stdout.strip() or result.stderr.strip()
+    if result.returncode != 0 or reply not in ("", "ok"):
+        raise RuntimeError(f"hyprctl {' '.join(args)}: {reply} (exit {result.returncode})")
 
 
 def lua(text):
@@ -181,11 +193,12 @@ def lua(text):
 
 
 def hyprctl_classic_or_lua(classic, lua_code):
-    # Hyprland with a Lua config (hyprland.lua) answers "unknown request" to keyword and dispatch
+    # with a Lua config (hyprland.lua), keyword answers "unknown request" and dispatch is run
+    # as hl.dispatch(...), so the classic syntax fails pointing at Lua
     try:
         hyprctl(*classic)
     except RuntimeError as exc:
-        if "unknown request" not in str(exc):
+        if not any(sign in str(exc) for sign in ("unknown request", "dispatch in lua")):
             raise
         hyprctl("eval", lua_code)
 

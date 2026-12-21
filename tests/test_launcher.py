@@ -5,6 +5,7 @@ import socket
 import struct
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -161,3 +162,22 @@ def test_text_checks():
     assert launcher.lua('say "hi" \\ there') == '"say \\"hi\\" \\\\ there"'
     with pytest.raises(ValueError):
         launcher.lua("a\nb")
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [(0, "unknown request"), (7, "error: dispatch in lua is a shorthand for hl.dispatch(...)")],
+)
+def test_lua_fallback(monkeypatch, returncode, stdout):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        failed = argv[1] != "eval"
+        return SimpleNamespace(
+            returncode=returncode if failed else 0, stdout=stdout if failed else "", stderr=""
+        )
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
+    assert calls == ["dispatch", "eval"]
