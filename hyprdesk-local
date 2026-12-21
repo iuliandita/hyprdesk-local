@@ -856,7 +856,9 @@ def client(args):
     user = None
     if args.command != "screenshot":
         window = active_window()
-        if window and window_output(window) != session["output"]:
+        where = window_output(window) if window else None
+        # a window on another session's headless output belongs to another agent, not the user
+        if where and where != session["output"] and not where.startswith("HYPRDESK-"):
             user = window["address"]
     try:
         return act(args, session, symbols)
