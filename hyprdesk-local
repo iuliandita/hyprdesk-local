@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("outputs")
+    share = commands.add_parser("share")
+    share.add_argument("--output", required=True)
+    share.add_argument("--port", type=int)
+    share.add_argument("--allow-input", action="store_true")
+    return parser.parse_args(argv)
+
+
+def outputs():
+    return json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], text=True))
+
+
+def wayvnc_args(directory, output, allow_input):
+    args = ["wayvnc", "-C", str(directory / "config"), "-S", str(directory / "ctl"), "-o", output]
+    if not allow_input:
+        args.append("-d")
+    return args + ["unix:" + str(directory / "vnc.sock")]
+
+
+def websockify_args(directory, port):
+    address = f"127.0.0.1:{port}"
+    return [
+        "websockify",
+        address,
+        "--web",
+        str(directory / "web"),
+        "--unix-target",
+        str(directory / "vnc.sock"),
+        "--auth-plugin",
+        "ExpectOrigin",
+        "--auth-source",
+        "http://" + address,
+    ]
+
+
+def session_config(directory, password):
+    path = directory / "config"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as config:
+        config.write(
+            f"enable_auth=true\nrelax_encryption=true\nusername=hyprdesk\npassword={password}\n"
+        )
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def stop(processes):
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+    deadline = time.monotonic() + 3
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def share(args, novnc):
+    names = [m["name"] for m in outputs()]
+    if args.output not in names:
+        raise ValueError(f"unknown output {args.output!r}; valid outputs: {', '.join(names)}")
+    if args.allow_input:
+        if not sys.stdin.isatty():
+            raise ValueError("--allow-input requires an interactive terminal")
+        print("WARNING: remote input is enabled.", file=sys.stderr)
+        if input("Type the output name to confirm: ") != args.output:
+            raise ValueError("output confirmation did not match")
+    if args.port is not None and not 1 <= args.port <= 65535:
+        raise ValueError("port must be between 1 and 65535")
+    port = args.port or free_port()
+    directory = Path(tempfile.mkdtemp(prefix="hyprdesk.", dir=os.environ["XDG_RUNTIME_DIR"]))
+    processes = []
+    stopped = False
+    old_handlers = {}
+
+    def handle_stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            old_handlers[sig] = signal.signal(sig, handle_stop)
+        password = secrets.token_urlsafe(24)
+        session_config(directory, password)
+        web = directory / "web"
+        web.mkdir()
+        shutil.copyfile(Path(__file__).resolve().parent / "web/index.html", web / "index.html")
+        for name in ("core", "vendor"):
+            (web / name).symlink_to(novnc / name, target_is_directory=True)
+        processes.append(subprocess.Popen(wayvnc_args(directory, args.output, args.allow_input)))
+        deadline = time.monotonic() + 5
+        while not (directory / "vnc.sock").exists():
+            if stopped:
+                return 0
+            if processes[0].poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("wayvnc failed to create its socket")
+            time.sleep(0.05)
+        processes.append(subprocess.Popen(websockify_args(directory, port)))
+        print(
+            f"http://127.0.0.1:{port}/#u=hyprdesk&p={password}&view_only={int(not args.allow_input)}",
+            flush=True,
+        )
+        while not stopped:
+            if any(p.poll() is not None for p in processes):
+                raise RuntimeError("a server exited unexpectedly")
+            time.sleep(0.1)
+        return 0
+    finally:
+        stop(processes)
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+        shutil.rmtree(directory)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        if os.geteuid() == 0:
+            raise ValueError("refusing to run as root")
+        for name in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"):
+            if not os.environ.get(name):
+                raise ValueError(f"{name} is required")
+        if args.command == "outputs":
+            for monitor in outputs():
+                print(f"{monitor['name']}: {monitor['width']}x{monitor['height']}")
+            return 0
+        for command in ("wayvnc", "websockify"):
+            if not shutil.which(command):
+                raise ValueError(f"{command} is required")
+        override = os.environ.get("HYPRDESK_NOVNC_DIR")
+        candidates = (
+            [Path(override)]
+            if override
+            else [Path("/usr/share/webapps/novnc"), Path("/usr/share/novnc")]
+        )
+        novnc = next((p for p in candidates if p.is_dir()), None)
+        if novnc is None:
+            raise ValueError("noVNC directory not found")
+        return share(args, novnc)
+    except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        print(f"hyprdesk-local: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

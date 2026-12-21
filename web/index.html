@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>connecting</title>
+<div id="status">connecting</div>
+<div id="screen"></div>
+<script type="module">
+import RFB from './core/rfb.js';
+const params = new URLSearchParams(location.hash.slice(1));
+const username = params.get('u');
+const password = params.get('p');
+const viewOnly = params.get('view_only') !== '0';
+history.replaceState(null, '', location.pathname);
+const status = text => { document.getElementById('status').textContent = text; document.title = text; };
+const rfb = new RFB(document.getElementById('screen'), `ws://${location.host}/websockify`, {credentials: {username, password}});
+rfb.viewOnly = viewOnly;
+rfb.scaleViewport = true;
+let failed = false;
+rfb.addEventListener('connect', () => status('connected'));
+rfb.addEventListener('securityfailure', () => { failed = true; status('security failure'); });
+rfb.addEventListener('disconnect', () => { if (!failed) status('disconnected'); });
+</script>
