@@ -567,27 +567,28 @@ def capture(sock, width, height, frame=None):
 
 
 def keep_fresh(directory):
-    # wayvnc captures only while a client asks for frames, and a new connection first gets the
-    # frame kept from the last one; a quiet viewer keeps that frame current for agent commands.
-    # It pauses when no command ran for a while, so an idle session costs no capture work.
+    # wayvnc captures for as long as any client is connected, and a new connection first gets
+    # the frame kept from the last one. A quiet viewer keeps that frame current for agent
+    # commands, and hangs up when no command ran for a while so an idle session costs nothing.
     active, fresh = Path(directory) / "active", Path(directory) / "fresh"
-    try:
-        sock, width, height = rfb_connect(directory)
-    except (OSError, RuntimeError):
-        return
-    with sock:
-        sock.settimeout(None)
-        frame = None
+    while True:
         try:
-            while True:
-                if time.time() - active.stat().st_mtime > IDLE_AFTER:
-                    time.sleep(0.2)
-                    continue
-                width, height, frame = capture(sock, width, height, frame)
-                fresh.touch()
+            while time.time() - active.stat().st_mtime > IDLE_AFTER:
                 time.sleep(0.2)
+            sock, width, height = rfb_connect(directory)
         except (OSError, RuntimeError):
-            pass
+            return
+        with sock:
+            sock.settimeout(None)
+            try:
+                # the first update may be the kept frame; incremental ones are new captures
+                width, height, frame = capture(sock, width, height)
+                while time.time() - active.stat().st_mtime <= IDLE_AFTER:
+                    width, height, frame = capture(sock, width, height, frame)
+                    fresh.touch()
+                    time.sleep(0.2)
+            except (OSError, RuntimeError):
+                return
 
 
 def wake(directory, wait):
