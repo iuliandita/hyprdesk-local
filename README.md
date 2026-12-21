@@ -74,6 +74,8 @@ A typical agent session:
 (umask 077; hyprdesk-local share --headless --allow-input --confirm headless --json > session.json) &
 hyprdesk-local launch -- firefox
 hyprdesk-local screenshot shot.png            # look, then act
+hyprdesk-local click 960 540                  # launch does not move keyboard focus
+hyprdesk-local type 'hello'
 ```
 
 When a headless session stops, Hyprland moves the windows left on its workspace to one of your monitors.
