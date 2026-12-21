@@ -6,9 +6,10 @@ An on-demand, localhost-only desktop session launcher for Hyprland using [WayVNC
 
 ## What it does
 
-- Shares exactly one Hyprland output, chosen by name. There is no default output. If that output goes away, the session stops instead of falling back to another one. Viewers cannot resize it.
+- Shares exactly one Hyprland output, chosen by name, or a new empty output that exists only for the session. There is no default output. If that output goes away, the session stops instead of falling back to another one. Viewers cannot resize it.
 - Runs in the foreground and listens only on `127.0.0.1`. No root, autostart, or LAN exposure.
 - Starts view-only. Mouse and keyboard input need `--allow-input` plus a typed confirmation.
+- Gives agents a command-line way in: screenshots as PNG, pointer and keyboard commands, and JSON output.
 - Requires a random per-session token and checks the browser's Origin header.
 - Stops WayVNC and websockify together and removes all session files when it exits.
 
@@ -22,17 +23,64 @@ It wraps existing tools rather than implementing a VNC server. It does not depen
 - noVNC 1.7 or newer, in `/usr/share/webapps/novnc` or `/usr/share/novnc`; set `HYPRDESK_NOVNC_DIR` to use another location
 - Python 3.12 or newer (standard library only)
 
+## Install
+
+```sh
+git clone https://github.com/iuliandita/hyprdesk-local.git
+ln -s "$PWD/hyprdesk-local/hyprdesk-local" ~/.local/bin/hyprdesk-local
+```
+
 ## Usage
 
 ```sh
-./hyprdesk-local outputs                      # list output names
-./hyprdesk-local share --output NAME          # view-only session
-./hyprdesk-local share --output NAME --allow-input
+hyprdesk-local outputs                        # list output names (--json for one object per line)
+hyprdesk-local share --output NAME            # view-only session of an existing output
+hyprdesk-local share --output NAME --allow-input
+hyprdesk-local share --headless               # a new empty 1920x1080 output for this session
+hyprdesk-local share --headless 1280x720 --allow-input
 ```
 
-`share` prints a single `http://127.0.0.1:PORT/#t=...` URL. Open it in a browser on the same machine. Press Ctrl-C to stop the session. Use `--port N` to pick a fixed port instead of a free one.
+`share` prints a single `http://127.0.0.1:PORT/#t=...` URL, or one JSON line with `--json`. Open the URL in a browser on the same machine. Press Ctrl-C to stop the session. Use `--port N` to pick a fixed port instead of a free one.
 
-With `--allow-input`, the launcher asks you to type the output name before it starts. It refuses to run without an interactive terminal.
+With `--allow-input`, the launcher asks you to type the output name (or `headless`) before it starts. Without a terminal, pass the same word with `--confirm NAME`; anything else is refused.
+
+`--headless` creates a virtual output named `HYPRDESK-...` at scale 1, shares it, and removes it when the session stops. It starts empty: move a window to it, or start one on its workspace. Your real monitors are never captured.
+
+### Agents
+
+While a session runs, these commands talk to it directly over its private socket, without a browser:
+
+```sh
+hyprdesk-local sessions                       # running sessions, one JSON object per line
+hyprdesk-local screenshot shot.png            # full-size PNG of the shared output; - for stdout
+hyprdesk-local click 960 540                  # also --button right, --double
+hyprdesk-local move 100 200
+hyprdesk-local drag 100 200 400 200
+hyprdesk-local scroll 960 540 down --amount 5
+hyprdesk-local type 'hello, world'
+hyprdesk-local key ctrl+l Return super+1
+hyprdesk-local launch -- firefox --new-window  # start a program on the shared output's workspace
+```
+
+Coordinates are 0-based pixels of the screenshot. Pointer, keyboard, and `launch` commands are refused unless the session was started with `--allow-input`. With several sessions running, pick one with `--session`, giving its directory or output name from the `sessions` output. Exit status 0 means the events were delivered.
+
+`type` and `key` go to the focused window, so they are refused unless keyboard focus is on the shared output: click a window there first. `type` accepts printable ASCII only, because WayVNC types through a US keymap and drops what it cannot produce.
+
+`launch` waits for a new window on the shared output and prints it as JSON. If none appears there, it fails and names any new windows that opened elsewhere. It works with both the classic config and a Lua config (`hyprland.lua`), where `hyprctl keyword` and `hyprctl dispatch` are not available.
+
+A typical agent session:
+
+```sh
+(umask 077; hyprdesk-local share --headless --allow-input --confirm headless --json > session.json) &
+hyprdesk-local launch -- firefox
+hyprdesk-local screenshot shot.png            # look, then act
+hyprdesk-local click 960 540                  # launch does not move keyboard focus
+hyprdesk-local type 'hello'
+```
+
+When a headless session stops, Hyprland moves the windows left on its workspace to one of your monitors.
+
+To use the browser view from another machine, forward the port over SSH with the same local port, since the page checks its own origin: `ssh -L PORT:127.0.0.1:PORT HOST`.
 
 ## How the session is protected
 
@@ -40,13 +88,16 @@ With `--allow-input`, the launcher asks you to type the output name before it st
 - websockify is the only network listener. It binds `127.0.0.1`, accepts only the per-session token from a 0600 file, and rejects WebSocket requests whose Origin is not the session's own page. This blocks other local users who don't know the token, and web pages on other origins in your browser.
 - The token travels in the URL fragment, which browsers do not send to servers. The page removes it from the address bar after reading it. It is never passed as a command-line argument, and it is redacted from websockify's log output.
 - Traffic between the browser and websockify is unencrypted. It never leaves the loopback interface.
+- The agent commands connect to WayVNC's Unix socket directly. That needs no token, since only your user can open the session directory.
 
 ### Limits
 
 - Any process running as your user can already read your screen through Wayland and can read the session directory. This tool does not protect against your own account.
 - Anyone who sees the printed URL, or reads your terminal scrollback, can open the session until it stops.
-- The selected output may show sensitive information. Close or move private windows before you share it. Bars, docks, and notifications drawn by your desktop shell are captured too.
-- With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input.
+- The selected output may show sensitive information. Close or move private windows before you share it. Bars, docks, and notifications drawn by your desktop shell are captured too, and a bar on a headless output can show the title of the window you have focused elsewhere.
+- With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input. After an agent clicks on a headless output, your cursor stays there until you move it back.
+- `type` and `key` check that the focused window is on the shared output right before sending, but focus can still move in the moment between the check and the keystroke. Hyprland also does not report keyboard focus held by a shell panel or launcher (a layer surface) on another output.
+- WayVNC 0.10.2 can crash when clients repeatedly hang up right after connecting. The session then stops cleanly.
 
 ## Development
 

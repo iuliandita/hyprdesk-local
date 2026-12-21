@@ -2,6 +2,8 @@ import importlib.machinery
 import importlib.util
 import os
 import socket
+import struct
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,7 +25,7 @@ def test_output_required():
 def test_unknown_output(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "outputs", lambda: [{"name": "known"}])
     with pytest.raises(ValueError, match="known"):
-        launcher.share(SimpleNamespace(output="missing", allow_input=False), tmp_path)
+        launcher.share(launcher.parse_args(["share", "--output", "missing"]), tmp_path)
 
 
 def test_session_config(tmp_path, monkeypatch):
@@ -61,7 +63,9 @@ def test_input_requires_tty(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "outputs", lambda: [{"name": "test"}])
     monkeypatch.setattr(launcher.sys.stdin, "isatty", lambda: False)
     with pytest.raises(ValueError, match="terminal"):
-        launcher.share(SimpleNamespace(output="test", allow_input=True), tmp_path)
+        launcher.share(
+            launcher.parse_args(["share", "--output", "test", "--allow-input"]), tmp_path
+        )
 
 
 def test_cleanup_on_start_failure(monkeypatch, tmp_path):
@@ -69,7 +73,7 @@ def test_cleanup_on_start_failure(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(launcher.subprocess, "Popen", Mock(side_effect=OSError("failure")))
     with pytest.raises(OSError):
-        launcher.share(SimpleNamespace(output="test", allow_input=False, port=None), tmp_path)
+        launcher.share(launcher.parse_args(["share", "--output", "test"]), tmp_path)
     assert not list(tmp_path.glob("hyprdesk.*"))
 
 
@@ -96,3 +100,101 @@ def test_busy_port():
         sock.listen()
         with pytest.raises(ValueError, match="in use"):
             launcher.free_port(sock.getsockname()[1])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["share"],
+        ["share", "--output", "a", "--headless"],
+        ["share", "--headless", "big"],
+        ["share", "--output", "a", "--confirm", "a"],
+    ],
+)
+def test_bad_share_args(argv):
+    with pytest.raises(SystemExit):
+        launcher.parse_args(argv)
+
+
+def test_confirm_must_match(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, "outputs", lambda: [{"name": "test"}])
+    args = launcher.parse_args(["share", "--output", "test", "--allow-input", "--confirm", "x"])
+    with pytest.raises(ValueError, match="'test'"):
+        launcher.share(args, tmp_path)
+
+
+def test_capture_and_png():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        pixels = bytes([1, 2, 3, 0, 4, 5, 6, 0])
+        theirs.sendall(b"\x00\x00" + struct.pack(">HHHHHi", 1, 0, 0, 2, 1, 0) + pixels)
+        width, height, frame = launcher.capture(ours, 2, 1)
+    assert (width, height, bytes(frame)) == (2, 1, pixels)
+    data = launcher.png(width, height, frame)
+    assert data.startswith(b"\x89PNG")
+    idat = data[data.index(b"IDAT") + 4 : data.index(b"IEND") - 8]
+    assert zlib.decompress(idat) == bytes([0, 3, 2, 1, 6, 5, 4])
+
+
+def test_keysyms():
+    assert [launcher.keysym(k) for k in ("a", "\n", "ctrl", "F5", "\u20ac")] == [
+        0x61,
+        0xFF0D,
+        0xFFE3,
+        0xFFC2,
+        0x010020AC,
+    ]
+
+
+def test_capture_ignores_repeated_size():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        size = struct.pack(">HHHHi", 0, 0, 2, 1, -223)
+        pixels = struct.pack(">HHHHi", 0, 0, 2, 1, 0) + bytes(8)
+        theirs.sendall(b"\x00\x00" + struct.pack(">H", 2) + size + pixels)
+        assert launcher.capture(ours, 2, 1)[:2] == (2, 1)
+
+
+def test_text_checks():
+    assert launcher.text_keysyms("a\n") == [[0x61], [0xFF0D]]
+    with pytest.raises(ValueError, match="ASCII"):
+        launcher.text_keysyms("caf\u00e9")
+    assert launcher.lua('say "hi" \\ there') == '"say \\"hi\\" \\\\ there"'
+    with pytest.raises(ValueError):
+        launcher.lua("a\nb")
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "lua_works"),
+    [
+        (0, "unknown request", True),
+        (7, "error: dispatch in lua is a shorthand for hl.dispatch(...)", True),
+        (1, "some other wording", False),
+    ],
+)
+def test_lua_fallback(monkeypatch, returncode, stdout, lua_works):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        if argv[1] == "eval" and lua_works:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    if lua_works:
+        launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
+    else:
+        with pytest.raises(RuntimeError, match="Lua form"):
+            launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
+    assert calls == ["dispatch", "eval"]
+
+
+def test_incremental_capture_updates_frame():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        frame = bytearray(8)
+        theirs.sendall(b"\x00\x00\x00\x01" + struct.pack(">HHHHi", 1, 0, 1, 1, 0) + bytes([9] * 4))
+        launcher.capture(ours, 2, 1, frame)
+        assert theirs.recv(10)[:2] == b"\x03\x01"
+    assert frame == bytearray(4) + bytearray([9] * 4)

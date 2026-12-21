@@ -5,26 +5,143 @@ import json
 import os
 import re
 import secrets
+import select
+import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Share one Hyprland output on localhost through WayVNC and noVNC, "
+        "and drive a running session from the command line."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("outputs")
-    share = commands.add_parser("share")
-    share.add_argument("--output", required=True)
-    share.add_argument("--port", type=int)
-    share.add_argument("--allow-input", action="store_true")
-    return parser.parse_args(argv)
+    listing = commands.add_parser("outputs", help="list Hyprland outputs")
+    listing.add_argument("--json", action="store_true", help="print one JSON object per output")
+    share = commands.add_parser("share", help="start a session in the foreground")
+    target = share.add_mutually_exclusive_group(required=True)
+    target.add_argument("--output", help="share this existing output")
+    target.add_argument(
+        "--headless",
+        nargs="?",
+        const="1920x1080",
+        metavar="WxH",
+        help="share a new empty output that exists only for this session (default 1920x1080)",
+    )
+    share.add_argument("--port", type=int, help="fixed port on 127.0.0.1 (default: a free one)")
+    share.add_argument(
+        "--allow-input", action="store_true", help="let viewers and agents send pointer and keys"
+    )
+    share.add_argument(
+        "--confirm",
+        metavar="NAME",
+        help="confirm --allow-input without a terminal: the output name, or 'headless'",
+    )
+    share.add_argument("--json", action="store_true", help="print the session as one JSON line")
+    commands.add_parser("sessions", help="list running sessions as JSON")
+    shot = add_client(commands, "screenshot", "save the shared output as a PNG")
+    shot.add_argument(
+        "file", help="PNG path (then prints a JSON line with the size), or - for PNG on stdout"
+    )
+    move = add_client(commands, "move", "move the pointer")
+    click = add_client(commands, "click", "click at a point")
+    for cmd in (move, click):
+        cmd.add_argument("x", type=int)
+        cmd.add_argument("y", type=int)
+    click.add_argument("--button", choices=BUTTONS, default="left")
+    click.add_argument("--double", action="store_true")
+    drag = add_client(commands, "drag", "drag with the left button")
+    for name in ("x1", "y1", "x2", "y2"):
+        drag.add_argument(name, type=int)
+    scroll = add_client(commands, "scroll", "scroll the wheel at a point")
+    scroll.add_argument("x", type=int)
+    scroll.add_argument("y", type=int)
+    scroll.add_argument("direction", choices=("up", "down", "left", "right"))
+    scroll.add_argument("--amount", type=positive, default=3, help="wheel steps (default 3)")
+    focus = "refused unless keyboard focus is on a window on the shared output"
+    typing = add_client(commands, "type", "type printable ASCII text into the focused window")
+    typing.add_argument("text", help="printable ASCII; \\n and \\t press Return and Tab")
+    typing.epilog = focus
+    key = add_client(commands, "key", "press keys or combos such as ctrl+l, super+Return, Escape")
+    key.add_argument(
+        "combos",
+        nargs="+",
+        help="a single character or one of: "
+        + ", ".join(k for k in KEYSYMS if not k.startswith("f"))
+        + ", f1-f12; join with + for combos",
+    )
+    key.epilog = focus
+    launch = add_client(commands, "launch", "start a program on the shared output's workspace")
+    launch.add_argument("program", nargs="+", help="program and arguments; put -- before them")
+    launch.add_argument(
+        "--timeout", type=positive, default=15, help="seconds to wait for its window (default 15)"
+    )
+    launch.epilog = "prints the new window as JSON; fails if it opens on another output"
+    args = parser.parse_args(argv)
+    if args.command == "share":
+        if args.headless is not None and not re.fullmatch(
+            r"[1-9]\d{2,4}x[1-9]\d{2,4}", args.headless
+        ):
+            parser.error("--headless takes a size like 1920x1080")
+        if args.confirm is not None and not args.allow_input:
+            parser.error("--confirm only applies with --allow-input")
+    return args
+
+
+BUTTONS = {"left": 1, "middle": 2, "right": 4}
+IDLE_AFTER = 30
+WHEEL = {"up": 8, "down": 16, "left": 32, "right": 64}
+KEYSYMS = {
+    "return": 0xFF0D,
+    "enter": 0xFF0D,
+    "escape": 0xFF1B,
+    "esc": 0xFF1B,
+    "tab": 0xFF09,
+    "backspace": 0xFF08,
+    "delete": 0xFFFF,
+    "insert": 0xFF63,
+    "home": 0xFF50,
+    "end": 0xFF57,
+    "page_up": 0xFF55,
+    "page_down": 0xFF56,
+    "left": 0xFF51,
+    "up": 0xFF52,
+    "right": 0xFF53,
+    "down": 0xFF54,
+    "space": 0x20,
+    "ctrl": 0xFFE3,
+    "shift": 0xFFE1,
+    "alt": 0xFFE9,
+    "super": 0xFFEB,
+    **{f"f{n}": 0xFFBD + n for n in range(1, 13)},
+}
+
+
+def add_client(commands, name, help):
+    cmd = commands.add_parser(name, help=help)
+    cmd.add_argument(
+        "--session", help="session directory or output name, when more than one is running"
+    )
+    if name not in ("screenshot", "type", "key", "launch"):
+        cmd.epilog = "coordinates are 0-based pixels of the screenshot; put -- before negatives"
+    return cmd
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
 
 
 def outputs():
@@ -57,14 +174,90 @@ def websockify_args(directory, port):
     ]
 
 
+def write_private(path, content):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as file:
+        file.write(content)
+
+
 def session_config(directory, token):
-    for name, content in (
-        ("config", ""),
-        ("tokens", f"{token}: unix_socket:{directory / 'vnc.sock'}\n"),
-    ):
-        fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as file:
-            file.write(content)
+    write_private(directory / "config", "")
+    write_private(directory / "tokens", f"{token}: unix_socket:{directory / 'vnc.sock'}\n")
+
+
+def hyprctl(*args):
+    result = subprocess.run(["hyprctl", *args], capture_output=True, text=True, check=False)
+    reply = result.stdout.strip() or result.stderr.strip()
+    if result.returncode != 0 or reply not in ("", "ok"):
+        raise RuntimeError(f"hyprctl {' '.join(args)}: {reply} (exit {result.returncode})")
+
+
+def lua(text):
+    if not text.isprintable() or not text.isascii():
+        raise ValueError("only printable ASCII can be passed to a Lua config")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def hyprctl_classic_or_lua(classic, lua_code):
+    # with a Lua config (hyprland.lua) keyword is an unknown request and dispatch is run as
+    # hl.dispatch(...), so the classic syntax fails; the error text varies between releases
+    try:
+        hyprctl(*classic)
+    except RuntimeError as classic_error:
+        try:
+            hyprctl("eval", lua_code)
+        except RuntimeError as lua_error:
+            raise RuntimeError(f"{classic_error}; Lua form: {lua_error}") from None
+
+
+def create_headless(size):
+    name = f"HYPRDESK-{secrets.token_hex(3).upper()}"
+    hyprctl("output", "create", "headless", name)
+    try:
+        # scale 1 so viewers and agents get the full size rather than a HiDPI half
+        hyprctl_classic_or_lua(
+            ("keyword", "monitor", f"{name},{size}@60,auto,1"),
+            f'hl.monitor({{output = "{name}", mode = "{size}@60", position = "auto", scale = 1}})',
+        )
+        deadline = time.monotonic() + 5
+        while not any(
+            m["name"] == name and f"{m['width']}x{m['height']}" == size for m in outputs()
+        ):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"headless output {name} did not come up at {size}")
+            time.sleep(0.05)
+    except BaseException:
+        remove_headless(name)
+        raise
+    return name
+
+
+def focused_output():
+    return next((m["name"] for m in outputs() if m.get("focused")), None)
+
+
+def refocus(name):
+    # adding or removing an output moves monitor focus; put it back where the user had it
+    if not name or name not in {m["name"] for m in outputs()}:
+        return
+    try:
+        hyprctl_classic_or_lua(
+            ("dispatch", "focusmonitor", name),
+            f"hl.dispatch(hl.dsp.focus({{monitor = {lua(name)}}}))",
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"hyprdesk-local: could not restore monitor focus: {exc}", file=sys.stderr)
+
+
+def remove_headless(name):
+    try:
+        hyprctl("output", "remove", name)
+    except (OSError, RuntimeError) as exc:
+        print(
+            f"hyprdesk-local: could not remove {name} ({exc}); "
+            f"remove it with: hyprctl output remove {name}",
+            file=sys.stderr,
+        )
 
 
 def free_port(port=0):
@@ -157,15 +350,21 @@ def relay_websockify_errors(stream, token):
 
 
 def share(args, novnc):
-    names = [m["name"] for m in outputs()]
-    if args.output not in names:
-        raise ValueError(f"unknown output {args.output!r}; valid outputs: {', '.join(names)}")
+    if args.output is not None:
+        names = [m["name"] for m in outputs()]
+        if args.output not in names:
+            raise ValueError(f"unknown output {args.output!r}; valid outputs: {', '.join(names)}")
+    expected = args.output if args.output is not None else "headless"
     if args.allow_input:
-        if not sys.stdin.isatty():
-            raise ValueError("--allow-input requires an interactive terminal")
-        print("WARNING: remote input is enabled.", file=sys.stderr)
-        if input("Type the output name to confirm: ") != args.output:
-            raise ValueError("output confirmation did not match")
+        if args.confirm is not None:
+            if args.confirm != expected:
+                raise ValueError(f"--confirm must be {expected!r}")
+        elif sys.stdin.isatty():
+            print("WARNING: remote input is enabled.", file=sys.stderr)
+            if input(f"Type {expected!r} to confirm: ") != expected:
+                raise ValueError("confirmation did not match")
+        else:
+            raise ValueError(f"--allow-input requires a terminal or --confirm {expected}")
     if args.port is not None and not 1 <= args.port <= 65535:
         raise ValueError("port must be between 1 and 65535")
     port = free_port(args.port or 0)
@@ -176,6 +375,9 @@ def share(args, novnc):
     old_handlers = {}
     log_thread = None
     events = None
+    output = args.output
+    created = None
+    focused = None
 
     def handle_stop(signum, frame):
         nonlocal stopped
@@ -191,6 +393,10 @@ def share(args, novnc):
         for sig in (signal.SIGINT, signal.SIGTERM):
             old_handlers[sig] = signal.signal(sig, handle_stop)
         directory = Path(tempfile.mkdtemp(prefix="hyprdesk.", dir=os.environ["XDG_RUNTIME_DIR"]))
+        if args.headless is not None:
+            focused = focused_output()
+            output = created = create_headless(args.headless)
+            refocus(focused)
         token = secrets.token_urlsafe(32)
         session_config(directory, token)
         web = directory / "web"
@@ -200,7 +406,7 @@ def share(args, novnc):
             (web / name).symlink_to(novnc / name, target_is_directory=True)
         processes.append(
             subprocess.Popen(
-                wayvnc_args(directory, args.output, args.allow_input), start_new_session=True
+                wayvnc_args(directory, output, args.allow_input), start_new_session=True
             )
         )
         deadline = time.monotonic() + 5
@@ -212,8 +418,13 @@ def share(args, novnc):
             time.sleep(0.05)
         events, messages = subscribe(directory / "ctl")
         threading.Thread(
-            target=watch_output, args=(messages, args.output, handle_output_lost), daemon=True
+            target=watch_output, args=(messages, output, handle_output_lost), daemon=True
         ).start()
+        # a removal before the subscription would go unnoticed
+        if output not in {m["name"] for m in outputs()}:
+            raise RuntimeError(f"output {output} went away while the session started")
+        (directory / "active").touch()
+        threading.Thread(target=keep_fresh, args=(directory,), daemon=True).start()
         processes.append(
             subprocess.Popen(
                 websockify_args(directory, port),
@@ -233,13 +444,22 @@ def share(args, novnc):
             if processes[-1].poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("websockify failed to listen")
             time.sleep(0.05)
-        print(
-            f"http://127.0.0.1:{port}/#t={token}&view_only={int(not args.allow_input)}",
-            flush=True,
-        )
+        url = f"http://127.0.0.1:{port}/#t={token}&view_only={int(not args.allow_input)}"
+        session = {
+            "output": output,
+            "port": port,
+            "input": args.allow_input,
+            "pid": os.getpid(),
+            "instance": os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"),
+        }
+        write_private(directory / "session.json", json.dumps(session) + "\n")
+        if args.json:
+            print(json.dumps({"url": url, **session, "session": str(directory)}), flush=True)
+        else:
+            print(url, flush=True)
         while not stopped:
             if output_lost:
-                raise RuntimeError(f"output {args.output} went away; session stopped")
+                raise RuntimeError(f"output {output} went away; session stopped")
             if any(p.poll() is not None for p in processes):
                 raise RuntimeError("a server exited unexpectedly")
             time.sleep(0.1)
@@ -252,8 +472,344 @@ def share(args, novnc):
             log_thread.join(timeout=2)
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
+        if created is not None:
+            try:
+                had_focus = focused_output() == created
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                had_focus = True
+            remove_headless(created)
+            if had_focus:
+                refocus(focused)
         if directory is not None:
             shutil.rmtree(directory)
+
+
+def sessions():
+    found = []
+    for path in sorted(Path(os.environ["XDG_RUNTIME_DIR"]).glob("hyprdesk.*/session.json")):
+        try:
+            info = json.loads(path.read_text())
+            os.kill(info["pid"], 0)
+        except (OSError, ValueError, KeyError):
+            continue
+        found.append({**info, "session": str(path.parent)})
+    return found
+
+
+def find_session(choice):
+    found = sessions()
+    if choice:
+        for session in found:
+            if choice in (session["session"], session["output"]):
+                return session
+        raise ValueError(f"no running session matches {choice!r}; see the sessions command")
+    if not found:
+        raise ValueError("no running session; start one with share")
+    if len(found) > 1:
+        raise ValueError("several sessions are running; pick one with --session")
+    return found[0]
+
+
+def recv_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise RuntimeError("the session closed the connection")
+        data += chunk
+    return bytes(data)
+
+
+def rfb_connect(directory):
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.settimeout(10)
+        sock.connect(str(Path(directory) / "vnc.sock"))
+        recv_exact(sock, 12)
+        sock.sendall(b"RFB 003.008\n")
+        types = recv_exact(sock, recv_exact(sock, 1)[0])
+        if 1 not in types:
+            raise RuntimeError("the session requires authentication")
+        sock.sendall(b"\x01")
+        if struct.unpack(">I", recv_exact(sock, 4))[0] != 0:
+            raise RuntimeError("the session refused the connection")
+        sock.sendall(b"\x01")
+        width, height = struct.unpack(">HH", recv_exact(sock, 4))
+        recv_exact(sock, 16)
+        recv_exact(sock, struct.unpack(">I", recv_exact(sock, 4))[0])
+        # 32 bits per pixel, little endian, red at bit 16: bytes arrive as B, G, R, X
+        pixel_format = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+        sock.sendall(b"\x00\x00\x00\x00" + pixel_format)
+        # raw, plus DesktopSize and ExtendedDesktopSize so size changes are announced
+        sock.sendall(struct.pack(">BxHiii", 2, 3, 0, -223, -308))
+    except BaseException:
+        sock.close()
+        raise
+    return sock, width, height
+
+
+def capture(sock, width, height, frame=None):
+    # with a frame, ask only for what changed since it and update it in place
+    sock.sendall(struct.pack(">BBHHHH", 3, frame is not None, 0, 0, width, height))
+    return receive(sock, width, height, frame)
+
+
+def receive(sock, width, height, frame=None):
+    if frame is None or len(frame) != width * height * 4:
+        frame = bytearray(width * height * 4)
+    while True:
+        kind = recv_exact(sock, 1)[0]
+        if kind == 2:
+            continue
+        if kind == 3:
+            recv_exact(sock, 3)
+            recv_exact(sock, struct.unpack(">I", recv_exact(sock, 4))[0])
+            continue
+        if kind != 0:
+            raise RuntimeError(f"unexpected message {kind} from the session")
+        recv_exact(sock, 1)
+        resized = False
+        for _ in range(struct.unpack(">H", recv_exact(sock, 2))[0]):
+            x, y, w, h, encoding = struct.unpack(">HHHHi", recv_exact(sock, 12))
+            if encoding in (-223, -308):
+                if encoding == -308:
+                    recv_exact(sock, 3 + 16 * recv_exact(sock, 1)[0])
+                # wayvnc repeats the current size in every full update; only a change counts
+                if (w, h) != (width, height):
+                    width, height, resized = w, h, True
+            elif encoding == 0:
+                data = recv_exact(sock, w * h * 4)
+                if resized or x + w > width or y + h > height:
+                    continue
+                for row in range(h):
+                    start = ((y + row) * width + x) * 4
+                    frame[start : start + w * 4] = data[row * w * 4 : (row + 1) * w * 4]
+            else:
+                raise RuntimeError(f"unexpected encoding {encoding} from the session")
+        if resized:
+            return capture(sock, width, height)
+        return width, height, frame
+
+
+def keep_fresh(directory):
+    # wayvnc captures for as long as any client is connected, and a new connection first gets
+    # the frame kept from the last one. A quiet viewer keeps that frame current for agent
+    # commands, and hangs up when no command ran for a while so an idle session costs nothing.
+    active, fresh = Path(directory) / "active", Path(directory) / "fresh"
+    while Path(directory).exists():
+        try:
+            while time.time() - active.stat().st_mtime > IDLE_AFTER:
+                time.sleep(0.2)
+            sock, width, height = rfb_connect(directory)
+            with sock:
+                sock.settimeout(None)
+                # the first update may be the kept frame; incremental ones are new captures
+                width, height, frame = capture(sock, width, height)
+                while time.time() - active.stat().st_mtime <= IDLE_AFTER:
+                    sock.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, width, height))
+                    # an incremental update only comes once the screen changes, so keep
+                    # checking for idleness while a still screen leaves it pending
+                    while not select.select([sock], [], [], 1)[0]:
+                        if time.time() - active.stat().st_mtime > IDLE_AFTER:
+                            break
+                    else:
+                        width, height, frame = receive(sock, width, height, frame)
+                        fresh.touch()
+                        time.sleep(0.2)
+        except (OSError, RuntimeError):
+            # retry until the session ends; one failure must not leave later screenshots stale
+            time.sleep(1)
+
+
+def wake(directory, wait):
+    active, fresh = Path(directory) / "active", Path(directory) / "fresh"
+    now = time.time()
+    try:
+        previous = active.stat().st_mtime
+    except OSError:
+        previous = 0
+    active.touch()
+    # a screenshot wants a frame newer than the last command, or newer than now when the
+    # background viewer was paused; if none arrives the screen did not change
+    target = now if now - previous > IDLE_AFTER else previous
+    deadline = time.monotonic() + 0.6
+    while wait and time.monotonic() < deadline:
+        if fresh.exists() and fresh.stat().st_mtime >= target:
+            break
+        time.sleep(0.05)
+
+
+def png(width, height, frame):
+    rgb = bytearray(width * height * 3)
+    rgb[0::3], rgb[1::3], rgb[2::3] = frame[2::4], frame[1::4], frame[0::4]
+    stride = width * 3
+    raw = b"".join(b"\x00" + rgb[i : i + stride] for i in range(0, len(rgb), stride))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw, 6))
+        + chunk(b"IEND", b"")
+    )
+
+
+def keysym(name):
+    if name == "\n":
+        return KEYSYMS["return"]
+    if name == "\t":
+        return KEYSYMS["tab"]
+    if len(name) == 1:
+        value = ord(name)
+        return value if 0x20 <= value <= 0x7E or 0xA0 <= value <= 0xFF else 0x01000000 + value
+    if name.lower() in KEYSYMS:
+        return KEYSYMS[name.lower()]
+    raise ValueError(f"unknown key {name!r}")
+
+
+def text_keysyms(text):
+    bad = sorted({c for c in text if not (" " <= c <= "~" or c in "\n\t")})
+    if bad:
+        # wayvnc types through a US keymap and silently drops what it cannot produce
+        raise ValueError(f"type supports printable ASCII only; not: {''.join(bad)!r}")
+    return [[keysym(char)] for char in text]
+
+
+def keyboard_on(output):
+    window = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True))
+    if not window:
+        return False
+    names = {m["id"]: m["name"] for m in outputs()}
+    return names.get(window.get("monitor")) == output
+
+
+def workspace_of(output):
+    for monitor in outputs():
+        if monitor["name"] == output:
+            return monitor["activeWorkspace"]["id"]
+    raise ValueError(f"output {output} is gone")
+
+
+def clients():
+    return json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True))
+
+
+def launch_program(output, program, timeout):
+    command = shlex.join(program)
+    workspace = workspace_of(output)
+    before = {c["address"] for c in clients()}
+    hyprctl_classic_or_lua(
+        ("dispatch", "exec", f"[workspace {workspace} silent] {command}"),
+        f"hl.exec_cmd({lua(command)}, {{workspace = {lua(f'{workspace} silent')}}})",
+    )
+    deadline = time.monotonic() + timeout
+    elsewhere = []
+    while time.monotonic() < deadline:
+        new = [c for c in clients() if c["address"] not in before]
+        # other programs may open windows meanwhile; only one on the target workspace counts
+        here = [c for c in new if c["workspace"]["id"] == workspace]
+        if here:
+            info = {k: here[0].get(k) for k in ("address", "class", "title", "pid")}
+            print(json.dumps({**info, "workspace": workspace}))
+            return
+        elsewhere = new
+        time.sleep(0.1)
+    if elsewhere:
+        found = ", ".join(f"{c['address']} on workspace {c['workspace']['id']}" for c in elsewhere)
+        raise RuntimeError(f"no new window on {output} within {timeout} s; new elsewhere: {found}")
+    raise RuntimeError(f"no window appeared within {timeout} s; the program may still start")
+
+
+def pointer(sock, x, y, mask=0):
+    sock.sendall(struct.pack(">BBHH", 5, mask, x, y))
+
+
+def press(sock, symbols):
+    for symbol in symbols:
+        sock.sendall(struct.pack(">BBxxI", 4, 1, symbol))
+    for symbol in reversed(symbols):
+        sock.sendall(struct.pack(">BBxxI", 4, 0, symbol))
+
+
+def client(args):
+    session = find_session(args.session)
+    if session.get("instance"):
+        # hyprctl must reach the Hyprland that owns the shared output, not another one
+        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = session["instance"]
+    if args.command != "screenshot" and not session["input"]:
+        raise ValueError("this session is view-only; start it with --allow-input")
+    wake(session["session"], wait=args.command == "screenshot")
+    if args.command == "launch":
+        launch_program(session["output"], args.program, args.timeout)
+        return 0
+    if args.command == "key":
+        symbols = [[keysym(part) for part in combo.split("+")] for combo in args.combos]
+    elif args.command == "type":
+        symbols = text_keysyms(args.text)
+    keys = args.command in ("type", "key")
+    # keys go to whatever window has focus, which could be on another monitor
+    unfocused = f"keyboard focus is not on {session['output']}; click a window there first"
+    if keys and not keyboard_on(session["output"]):
+        raise ValueError(unfocused)
+    sock, width, height = rfb_connect(session["session"])
+    with sock:
+        names = ("x", "y", "x1", "y1", "x2", "y2")
+        points = [getattr(args, n) for n in names if hasattr(args, n)]
+        for x, y in zip(points[0::2], points[1::2]):
+            if not (0 <= x < width and 0 <= y < height):
+                # wayvnc 0.10 can crash when clients repeatedly hang up right after the
+                # handshake, so finish one round trip before refusing
+                capture(sock, width, height)
+                raise ValueError(f"point {x},{y} is outside the {width}x{height} screen")
+        if args.command == "screenshot":
+            # the first update on a new connection can be the frame cached for the last client
+            width, height, _ = capture(sock, width, height)
+            width, height, frame = capture(sock, width, height)
+            data = png(width, height, frame)
+            if args.file == "-":
+                sys.stdout.buffer.write(data)
+            else:
+                Path(args.file).write_bytes(data)
+                print(json.dumps({"file": args.file, "width": width, "height": height}))
+            return 0
+        if args.command in ("move", "click", "scroll"):
+            pointer(sock, args.x, args.y)
+        if args.command == "click":
+            for i in range(2 if args.double else 1):
+                if i:
+                    time.sleep(0.05)
+                # without a pause the press and release merge and the click is lost
+                pointer(sock, args.x, args.y, BUTTONS[args.button])
+                time.sleep(0.03)
+                pointer(sock, args.x, args.y)
+        elif args.command == "scroll":
+            for _ in range(args.amount):
+                pointer(sock, args.x, args.y, WHEEL[args.direction])
+                time.sleep(0.03)
+                pointer(sock, args.x, args.y)
+        elif args.command == "drag":
+            pointer(sock, args.x1, args.y1)
+            pointer(sock, args.x1, args.y1, 1)
+            for i in range(1, 11):
+                x = args.x1 + (args.x2 - args.x1) * i // 10
+                y = args.y1 + (args.y2 - args.y1) * i // 10
+                pointer(sock, x, y, 1)
+                time.sleep(0.01)
+            pointer(sock, args.x2, args.y2)
+        elif keys:
+            # focus can move while connecting or between combos; check again right before
+            for i, group in enumerate(symbols):
+                if (i == 0 or args.command == "key") and not keyboard_on(session["output"]):
+                    capture(sock, width, height)
+                    raise ValueError(unfocused)
+                press(sock, group)
+        # a round trip makes sure the server read every event before the socket closes
+        capture(sock, width, height)
+    return 0
 
 
 def main(argv=None):
@@ -261,13 +817,26 @@ def main(argv=None):
     try:
         if os.geteuid() == 0:
             raise ValueError("refusing to run as root")
-        for name in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"):
+        needed = ["XDG_RUNTIME_DIR"]
+        if args.command in ("outputs", "share"):
+            needed.append("WAYLAND_DISPLAY")
+        for name in needed:
             if not os.environ.get(name):
                 raise ValueError(f"{name} is required")
         if args.command == "outputs":
             for monitor in outputs():
-                print(f"{monitor['name']}: {monitor['width']}x{monitor['height']}")
+                if args.json:
+                    keys = ("name", "width", "height", "x", "y", "scale")
+                    print(json.dumps({k: monitor[k] for k in keys}))
+                else:
+                    print(f"{monitor['name']}: {monitor['width']}x{monitor['height']}")
             return 0
+        if args.command == "sessions":
+            for session in sessions():
+                print(json.dumps(session))
+            return 0
+        if args.command != "share":
+            return client(args)
         for command in ("wayvnc", "websockify"):
             if not shutil.which(command):
                 raise ValueError(f"{command} is required")
