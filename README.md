@@ -64,9 +64,9 @@ hyprdesk-local launch -- firefox --new-window  # start a program on the shared o
 
 Coordinates are 0-based pixels of the screenshot. Pointer, keyboard, and `launch` commands are refused unless the session was started with `--allow-input`. With several sessions running, pick one with `--session`, giving its directory or output name from the `sessions` output. Exit status 0 means the events were delivered.
 
-`type` and `key` go to the focused window, so they are refused unless keyboard focus is on the shared output: click a window there first. `type` accepts printable ASCII only, because WayVNC types through a US keymap and drops what it cannot produce.
+`type` and `key` go to the window on the shared output that was focused last (the one last clicked, for example), and are refused if there is none. Hyprland has one keyboard focus, so every input command takes it from you for a moment and then gives it back to the window you had focused. `type` accepts printable ASCII only, because WayVNC types through a US keymap and drops what it cannot produce.
 
-`launch` waits for a new window on the shared output and prints it as JSON. If none appears there, it fails and names any new windows that opened elsewhere. It works with both the classic config and a Lua config (`hyprland.lua`), where `hyprctl keyword` and `hyprctl dispatch` are not available.
+`launch` waits for a new window on the shared output and prints it as JSON, with its position and size in screenshot pixels. If none appears there, it fails and names any new windows that opened elsewhere. It works with both the classic config and a Lua config (`hyprland.lua`), where `hyprctl keyword` and `hyprctl dispatch` are not available.
 
 A typical agent session:
 
@@ -74,7 +74,6 @@ A typical agent session:
 (umask 077; hyprdesk-local share --headless --allow-input --confirm headless --json > session.json) &
 hyprdesk-local launch -- firefox
 hyprdesk-local screenshot shot.png            # look, then act
-hyprdesk-local click 960 540                  # launch does not move keyboard focus
 hyprdesk-local type 'hello'
 ```
 
@@ -89,7 +88,11 @@ claude mcp add --scope user hyprdesk -- hyprdesk-local mcp
 codex mcp add hyprdesk -- hyprdesk-local mcp
 ```
 
-Use the absolute path to `hyprdesk-local` if the client does not have `~/.local/bin` on its `PATH`. If the client was started outside the Hyprland session, without `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE`, the server finds the running Hyprland on its own, as long as there is only one.
+Codex asks before every MCP tool call, and `codex exec` refuses them. To let it work unattended, add `default_tools_approval_mode = "approve"` under `[mcp_servers.hyprdesk]` in `~/.codex/config.toml`. The ChatGPT desktop app's Codex reads the same file.
+
+Use the absolute path to `hyprdesk-local` if the client does not have `~/.local/bin` on its `PATH`. If the client was started outside the Hyprland session, without `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, or `HYPRLAND_INSTANCE_SIGNATURE`, the server finds the running Hyprland on its own, as long as there is only one.
+
+Browsers and other programs that keep one instance per user may join your running copy, with your logins, and open on your screen. The `launch` tool tells agents to start them with a separate, empty profile.
 
 To use the browser view from another machine, forward the port over SSH with the same local port, since the page checks its own origin: `ssh -L PORT:127.0.0.1:PORT HOST`.
 
@@ -107,7 +110,7 @@ To use the browser view from another machine, forward the port over SSH with the
 - Anyone who sees the printed URL, or reads your terminal scrollback, can open the session until it stops.
 - The selected output may show sensitive information. Close or move private windows before you share it. Bars, docks, and notifications drawn by your desktop shell are captured too, and a bar on a headless output can show the title of the window you have focused elsewhere.
 - With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input. After an agent clicks on a headless output, your cursor stays there until you move it back.
-- `type` and `key` check that the focused window is on the shared output right before sending, but focus can still move in the moment between the check and the keystroke. Hyprland also does not report keyboard focus held by a shell panel or launcher (a layer surface) on another output.
+- Input on the shared output briefly takes keyboard focus from you. Keys you press in that moment go to the agent's window, and a fullscreen game may notice the focus change. `type` and `key` check focus right before sending, but it can still move between the check and the keystroke. Hyprland also does not report keyboard focus held by a shell panel or launcher (a layer surface) on another output.
 - WayVNC 0.10.2 can crash when clients repeatedly hang up right after connecting. The session then stops cleanly.
 
 ## Development

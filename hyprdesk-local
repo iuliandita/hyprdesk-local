@@ -698,12 +698,33 @@ def text_keysyms(text):
     return [[keysym(char)] for char in text]
 
 
+def active_window():
+    return json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True)) or {}
+
+
+def window_output(window):
+    return {m["id"]: m["name"] for m in outputs()}.get(window.get("monitor"))
+
+
 def keyboard_on(output):
-    window = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True))
-    if not window:
-        return False
-    names = {m["id"]: m["name"] for m in outputs()}
-    return names.get(window.get("monitor")) == output
+    window = active_window()
+    return bool(window) and window_output(window) == output
+
+
+def focus_window(address):
+    hyprctl_classic_or_lua(
+        ("dispatch", "focuswindow", f"address:{address}"),
+        f"hl.dispatch(hl.dsp.focus({{window = {lua('address:' + address)}}}))",
+    )
+
+
+def focus_agent_window(output):
+    # the window last focused on the shared output, by Hyprland's focus history
+    workspace = workspace_of(output)
+    windows = [c for c in clients() if c["workspace"]["id"] == workspace]
+    if not windows:
+        raise ValueError(f"no window on {output} to type into; launch one first")
+    focus_window(min(windows, key=lambda c: c.get("focusHistoryID", 1 << 30))["address"])
 
 
 def workspace_of(output):
@@ -732,8 +753,13 @@ def launch_program(output, program, timeout):
         # other programs may open windows meanwhile; only one on the target workspace counts
         here = [c for c in new if c["workspace"]["id"] == workspace]
         if here:
-            info = {k: here[0].get(k) for k in ("address", "class", "title", "pid")}
-            print(json.dumps({**info, "workspace": workspace}))
+            window = here[0]
+            info = {k: window.get(k) for k in ("address", "class", "title", "pid")}
+            # where it sits in screenshot pixels, so the agent knows where to click
+            origin = next(m for m in outputs() if m["name"] == output)
+            x, y = window["at"][0] - origin["x"], window["at"][1] - origin["y"]
+            box = {"x": x, "y": y, "width": window["size"][0], "height": window["size"][1]}
+            print(json.dumps({**info, "workspace": workspace, **box}))
             return
         elsewhere = new
         time.sleep(0.1)
@@ -769,11 +795,33 @@ def client(args):
         symbols = [[keysym(part) for part in combo.split("+")] for combo in args.combos]
     elif args.command == "type":
         symbols = text_keysyms(args.text)
-    keys = args.command in ("type", "key")
+    else:
+        symbols = None
+    # there is one seat, so input on the shared output takes keyboard focus from the user;
+    # give it back after each command
+    user = None
+    if args.command != "screenshot":
+        window = active_window()
+        if window and window_output(window) != session["output"]:
+            user = window["address"]
+    try:
+        return act(args, session, symbols)
+    finally:
+        if user is not None and keyboard_on(session["output"]):
+            try:
+                focus_window(user)
+            except (RuntimeError, ValueError) as exc:
+                print(f"hyprdesk-local: could not give focus back: {exc}", file=sys.stderr)
+
+
+def act(args, session, symbols):
+    keys = symbols is not None
     # keys go to whatever window has focus, which could be on another monitor
-    unfocused = f"keyboard focus is not on {session['output']}; click a window there first"
+    unfocused = f"keyboard focus left {session['output']}; nothing more was typed"
     if keys and not keyboard_on(session["output"]):
-        raise ValueError(unfocused)
+        focus_agent_window(session["output"])
+        if not keyboard_on(session["output"]):
+            raise ValueError(f"could not focus a window on {session['output']}")
     sock, width, height = rfb_connect(session["session"])
     with sock:
         names = ("x", "y", "x1", "y1", "x2", "y2")
@@ -843,7 +891,7 @@ MCP_TOOLS = {
         [],
     ),
     "click": (
-        "Click at a point. Also gives keyboard focus to the window under it.",
+        "Click at a point. The window under it becomes the one type and key go to.",
         {
             **POINT,
             "button": {"enum": list(BUTTONS)},
@@ -868,24 +916,27 @@ MCP_TOOLS = {
     ),
     "type": (
         (
-            "Type printable ASCII into the focused window; \\n presses Return. Refused unless a "
-            "window on the agent desktop has keyboard focus: click it first."
+            "Type printable ASCII into the agent desktop window you last clicked or launched; "
+            "\\n presses Return."
         ),
         {"text": {"type": "string"}},
         ["text"],
     ),
     "key": (
         (
-            "Press keys or combos in order, such as ctrl+l, Return, Escape, alt+f4, super+q. "
-            "Refused unless a window on the agent desktop has keyboard focus: click it first."
+            "Press keys or combos in order, such as ctrl+l, Return, Escape, alt+f4, in the "
+            "agent desktop window you last clicked or launched."
         ),
         {"keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
         ["keys"],
     ),
     "launch": (
         (
-            "Start a program on the agent desktop and wait for its window. It does not get "
-            "keyboard focus until you click it."
+            "Start a program on the agent desktop and wait for its window; returns its position "
+            "in screenshot pixels. Programs that keep one instance per user, such as browsers, "
+            "may join the user's running copy and open on their screen instead: start them with "
+            "a separate profile, for example firefox --new-instance --profile DIR or chromium "
+            "--user-data-dir=DIR, with DIR a new empty directory."
         ),
         {
             "command": {
@@ -1074,6 +1125,12 @@ def main(argv=None):
     try:
         if os.geteuid() == 0:
             raise ValueError("refusing to run as root")
+        # MCP clients such as Codex start servers with a minimal environment
+        runtime = Path(f"/run/user/{os.getuid()}")
+        info = runtime.stat() if runtime.is_dir() else None
+        private = info is not None and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+        if not os.environ.get("XDG_RUNTIME_DIR") and private:
+            os.environ["XDG_RUNTIME_DIR"] = str(runtime)
         needed = ["XDG_RUNTIME_DIR"]
         if args.command in ("outputs", "share"):
             needed.append("WAYLAND_DISPLAY")
