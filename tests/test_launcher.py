@@ -181,3 +181,13 @@ def test_lua_fallback(monkeypatch, returncode, stdout):
     monkeypatch.setattr(launcher.subprocess, "run", run)
     launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
     assert calls == ["dispatch", "eval"]
+
+
+def test_incremental_capture_updates_frame():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        frame = bytearray(8)
+        theirs.sendall(b"\x00\x00\x00\x01" + struct.pack(">HHHHi", 1, 0, 1, 1, 0) + bytes([9] * 4))
+        launcher.capture(ours, 2, 1, frame)
+        assert theirs.recv(10)[:2] == b"\x03\x01"
+    assert frame == bytearray(4) + bytearray([9] * 4)

@@ -82,6 +82,10 @@ def parse_args(argv=None):
     key.epilog = focus
     launch = add_client(commands, "launch", "start a program on the shared output's workspace")
     launch.add_argument("program", nargs="+", help="program and arguments; put -- before them")
+    launch.add_argument(
+        "--timeout", type=positive, default=15, help="seconds to wait for its window (default 15)"
+    )
+    launch.epilog = "prints the new window as JSON; fails if it opens on another output"
     args = parser.parse_args(argv)
     if args.command == "share":
         if args.headless is not None and not re.fullmatch(
@@ -225,6 +229,23 @@ def create_headless(size):
     return name
 
 
+def focused_output():
+    return next((m["name"] for m in outputs() if m.get("focused")), None)
+
+
+def refocus(name):
+    # adding or removing an output moves monitor focus; put it back where the user had it
+    if not name or name not in {m["name"] for m in outputs()}:
+        return
+    try:
+        hyprctl_classic_or_lua(
+            ("dispatch", "focusmonitor", name),
+            f"hl.dispatch(hl.dsp.focus({{monitor = {lua(name)}}}))",
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"hyprdesk-local: could not restore monitor focus: {exc}", file=sys.stderr)
+
+
 def remove_headless(name):
     subprocess.run(["hyprctl", "output", "remove", name], capture_output=True, check=False)
 
@@ -346,6 +367,7 @@ def share(args, novnc):
     events = None
     output = args.output
     created = None
+    focused = None
 
     def handle_stop(signum, frame):
         nonlocal stopped
@@ -362,7 +384,9 @@ def share(args, novnc):
             old_handlers[sig] = signal.signal(sig, handle_stop)
         directory = Path(tempfile.mkdtemp(prefix="hyprdesk.", dir=os.environ["XDG_RUNTIME_DIR"]))
         if args.headless is not None:
+            focused = focused_output()
             output = created = create_headless(args.headless)
+            refocus(focused)
         token = secrets.token_urlsafe(32)
         session_config(directory, token)
         web = directory / "web"
@@ -386,6 +410,7 @@ def share(args, novnc):
         threading.Thread(
             target=watch_output, args=(messages, output, handle_output_lost), daemon=True
         ).start()
+        threading.Thread(target=keep_fresh, args=(directory,), daemon=True).start()
         processes.append(
             subprocess.Popen(
                 websockify_args(directory, port),
@@ -428,7 +453,10 @@ def share(args, novnc):
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
         if created is not None:
+            had_focus = focused_output() == created
             remove_headless(created)
+            if had_focus:
+                refocus(focused)
         if directory is not None:
             shutil.rmtree(directory)
 
@@ -497,9 +525,11 @@ def rfb_connect(directory):
     return sock, width, height
 
 
-def capture(sock, width, height):
-    sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
-    frame = bytearray(width * height * 4)
+def capture(sock, width, height, frame=None):
+    # with a frame, ask only for what changed since it and update it in place
+    sock.sendall(struct.pack(">BBHHHH", 3, frame is not None, 0, 0, width, height))
+    if frame is None or len(frame) != width * height * 4:
+        frame = bytearray(width * height * 4)
     while True:
         kind = recv_exact(sock, 1)[0]
         if kind == 2:
@@ -532,6 +562,24 @@ def capture(sock, width, height):
         if resized:
             return capture(sock, width, height)
         return width, height, frame
+
+
+def keep_fresh(directory):
+    # wayvnc captures only while a client asks for frames, and a new connection first gets the
+    # frame kept from the last one; a quiet viewer keeps that frame current for agent commands
+    try:
+        sock, width, height = rfb_connect(directory)
+    except (OSError, RuntimeError):
+        return
+    with sock:
+        sock.settimeout(None)
+        frame = None
+        try:
+            while True:
+                width, height, frame = capture(sock, width, height, frame)
+                time.sleep(0.2)
+        except (OSError, RuntimeError):
+            pass
 
 
 def png(width, height, frame):
@@ -589,13 +637,33 @@ def workspace_of(output):
     raise ValueError(f"output {output} is gone")
 
 
-def launch_program(output, program):
+def clients():
+    return json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True))
+
+
+def launch_program(output, program, timeout):
     command = shlex.join(program)
     workspace = workspace_of(output)
+    before = {c["address"] for c in clients()}
     hyprctl_classic_or_lua(
         ("dispatch", "exec", f"[workspace {workspace} silent] {command}"),
         f"hl.exec_cmd({lua(command)}, {{workspace = {lua(f'{workspace} silent')}}})",
     )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        new = [c for c in clients() if c["address"] not in before]
+        if new:
+            window = new[0]
+            info = {k: window.get(k) for k in ("address", "class", "title", "pid")}
+            if window["workspace"]["id"] != workspace:
+                raise RuntimeError(
+                    f"window {window['address']} opened on workspace "
+                    f"{window['workspace']['id']}, not on {output}"
+                )
+            print(json.dumps({**info, "workspace": workspace}))
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"no window appeared within {timeout} s; the program may still start")
 
 
 def pointer(sock, x, y, mask=0):
@@ -614,7 +682,7 @@ def client(args):
     if args.command != "screenshot" and not session["input"]:
         raise ValueError("this session is view-only; start it with --allow-input")
     if args.command == "launch":
-        launch_program(session["output"], args.program)
+        launch_program(session["output"], args.program, args.timeout)
         return 0
     if args.command == "key":
         symbols = [[keysym(part) for part in combo.split("+")] for combo in args.combos]
