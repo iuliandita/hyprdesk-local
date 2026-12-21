@@ -6,9 +6,10 @@ An on-demand, localhost-only desktop session launcher for Hyprland using [WayVNC
 
 ## What it does
 
-- Shares exactly one Hyprland output, chosen by name. There is no default output. If that output goes away, the session stops instead of falling back to another one. Viewers cannot resize it.
+- Shares exactly one Hyprland output, chosen by name, or a new empty output that exists only for the session. There is no default output. If that output goes away, the session stops instead of falling back to another one. Viewers cannot resize it.
 - Runs in the foreground and listens only on `127.0.0.1`. No root, autostart, or LAN exposure.
 - Starts view-only. Mouse and keyboard input need `--allow-input` plus a typed confirmation.
+- Gives agents a command-line way in: screenshots as PNG, pointer and keyboard commands, and JSON output.
 - Requires a random per-session token and checks the browser's Origin header.
 - Stops WayVNC and websockify together and removes all session files when it exits.
 
@@ -22,17 +23,55 @@ It wraps existing tools rather than implementing a VNC server. It does not depen
 - noVNC 1.7 or newer, in `/usr/share/webapps/novnc` or `/usr/share/novnc`; set `HYPRDESK_NOVNC_DIR` to use another location
 - Python 3.12 or newer (standard library only)
 
+## Install
+
+```sh
+git clone https://github.com/iuliandita/hyprdesk-local.git
+ln -s "$PWD/hyprdesk-local/hyprdesk-local" ~/.local/bin/hyprdesk-local
+```
+
 ## Usage
 
 ```sh
-./hyprdesk-local outputs                      # list output names
-./hyprdesk-local share --output NAME          # view-only session
-./hyprdesk-local share --output NAME --allow-input
+hyprdesk-local outputs                        # list output names (--json for one object per line)
+hyprdesk-local share --output NAME            # view-only session of an existing output
+hyprdesk-local share --output NAME --allow-input
+hyprdesk-local share --headless               # a new empty 1920x1080 output for this session
+hyprdesk-local share --headless 1280x720 --allow-input
 ```
 
-`share` prints a single `http://127.0.0.1:PORT/#t=...` URL. Open it in a browser on the same machine. Press Ctrl-C to stop the session. Use `--port N` to pick a fixed port instead of a free one.
+`share` prints a single `http://127.0.0.1:PORT/#t=...` URL, or one JSON line with `--json`. Open the URL in a browser on the same machine. Press Ctrl-C to stop the session. Use `--port N` to pick a fixed port instead of a free one.
 
-With `--allow-input`, the launcher asks you to type the output name before it starts. It refuses to run without an interactive terminal.
+With `--allow-input`, the launcher asks you to type the output name (or `headless`) before it starts. Without a terminal, pass the same word with `--confirm NAME`; anything else is refused.
+
+`--headless` creates a virtual output named `HYPRDESK-...` at scale 1, shares it, and removes it when the session stops. It starts empty: move a window to it, or start one on its workspace. Your real monitors are never captured.
+
+### Agents
+
+While a session runs, these commands talk to it directly over its private socket, without a browser:
+
+```sh
+hyprdesk-local sessions                       # running sessions, one JSON object per line
+hyprdesk-local screenshot shot.png            # full-size PNG of the shared output; - for stdout
+hyprdesk-local click 960 540                  # also --button right, --double
+hyprdesk-local move 100 200
+hyprdesk-local drag 100 200 400 200
+hyprdesk-local scroll 960 540 down --amount 5
+hyprdesk-local type 'hello, world'
+hyprdesk-local key ctrl+l Return super+1
+```
+
+Coordinates are pixels of the screenshot. Pointer and keyboard commands are refused unless the session was started with `--allow-input`. With several sessions running, pick one with `--session DIR` from the `sessions` output.
+
+A typical agent session:
+
+```sh
+hyprdesk-local share --headless --allow-input --confirm headless --json > session.json &
+hyprctl dispatch exec "[workspace N silent] firefox"   # N: the new output's workspace
+hyprdesk-local screenshot shot.png                     # look, then act
+```
+
+To use the browser view from another machine, forward the port over SSH with the same local port, since the page checks its own origin: `ssh -L PORT:127.0.0.1:PORT HOST`.
 
 ## How the session is protected
 
@@ -40,6 +79,7 @@ With `--allow-input`, the launcher asks you to type the output name before it st
 - websockify is the only network listener. It binds `127.0.0.1`, accepts only the per-session token from a 0600 file, and rejects WebSocket requests whose Origin is not the session's own page. This blocks other local users who don't know the token, and web pages on other origins in your browser.
 - The token travels in the URL fragment, which browsers do not send to servers. The page removes it from the address bar after reading it. It is never passed as a command-line argument, and it is redacted from websockify's log output.
 - Traffic between the browser and websockify is unencrypted. It never leaves the loopback interface.
+- The agent commands connect to WayVNC's Unix socket directly. That needs no token, since only your user can open the session directory.
 
 ### Limits
 
