@@ -268,3 +268,20 @@ def test_crop_and_shrink():
     assert (width, height, scale) == (2, 2, 2)
     assert small == frame[0:4] + frame[8:12] + frame[32:36] + frame[40:44]
     assert launcher.shrink(4, 4, frame, (8, 8)) == (4, 4, frame, 1)
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected"),
+    [(["4", "no"], False), (["4", "yes"], True), (["4", ""], True), ([None], True)],
+)
+def test_locked_fails_closed(monkeypatch, replies, expected):
+    answers = iter(replies)
+
+    def run(argv, **kwargs):
+        reply = next(answers)
+        if reply is None:
+            raise launcher.subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(stdout=reply + "\n")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    assert launcher.locked() is expected

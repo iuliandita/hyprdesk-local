@@ -117,6 +117,7 @@ To use the browser view from another machine, forward the port over SSH with the
 - The selected output may show sensitive information. Close or move private windows before you share it. Bars, docks, and notifications drawn by your desktop shell are captured too, and a bar on a headless output can show the title of the window you have focused elsewhere.
 - With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input. After an agent clicks on a headless output, your cursor stays there until you move it back.
 - Input on the shared output briefly takes keyboard focus from you. Keys you press in that moment go to the agent's window, and a fullscreen game may notice the focus change. `type` and `key` check focus right before sending, but it can still move between the check and the keystroke. Hyprland also does not report keyboard focus held by a shell panel or launcher (a layer surface) on another output.
+- The agent commands refuse input while the screen is locked, so keys never reach the lock screen's password field. They read the lock state from systemd-logind (`LockedHint` on your graphical session), which your lock screen must set; hyprlock and Noctalia do. If the state cannot be read, input is refused.
 - WayVNC 0.10.2 can crash when clients repeatedly hang up right after connecting. The session then stops cleanly.
 
 ## Development

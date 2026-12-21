@@ -752,6 +752,27 @@ def text_keysyms(text):
     return [[keysym(char)] for char in text]
 
 
+def locked():
+    # while the screen is locked, keys would go to the password field and fail logins; the
+    # lock screen sets LockedHint on the graphical login session. No answer counts as locked.
+    try:
+        session = subprocess.run(
+            ["loginctl", "show-user", str(os.getuid()), "--property=Display", "--value"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip() or os.environ.get("XDG_SESSION_ID", "")
+        hint = subprocess.run(
+            ["loginctl", "show-session", session, "--property=LockedHint", "--value"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return True
+    return hint != "no"
+
+
 def active_window():
     return json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True)) or {}
 
@@ -851,6 +872,8 @@ def client(args):
         symbols = text_keysyms(args.text)
     else:
         symbols = None
+    if args.command != "screenshot" and locked():
+        raise ValueError("the screen is locked, or its lock state is unknown; no input was sent")
     # there is one seat, so input on the shared output takes keyboard focus from the user;
     # give it back after each command
     user = None
@@ -937,11 +960,17 @@ def act(args, session, symbols):
             # focus can move at any moment, for example when the user clicks; check before
             # every key so nothing lands in their window
             target = active_window().get("address") if keyboard_on(session["output"]) else None
+            unit = "characters" if args.command == "type" else "keys"
             for i, group in enumerate(symbols):
                 if target is None or active_window().get("address") != target:
                     capture(sock, width, height)
-                    unit = "characters" if args.command == "type" else "keys"
                     raise ValueError(f"{unfocused} after {i} of {len(symbols)} {unit}")
+                if i and locked():
+                    capture(sock, width, height)
+                    raise ValueError(
+                        f"the screen locked; nothing more was typed after {i} of "
+                        f"{len(symbols)} {unit}"
+                    )
                 press(sock, group)
         # a round trip makes sure the server read every event before the socket closes
         capture(sock, width, height)
