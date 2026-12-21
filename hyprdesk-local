@@ -571,24 +571,22 @@ def keep_fresh(directory):
     # the frame kept from the last one. A quiet viewer keeps that frame current for agent
     # commands, and hangs up when no command ran for a while so an idle session costs nothing.
     active, fresh = Path(directory) / "active", Path(directory) / "fresh"
-    while True:
+    while Path(directory).exists():
         try:
             while time.time() - active.stat().st_mtime > IDLE_AFTER:
                 time.sleep(0.2)
             sock, width, height = rfb_connect(directory)
-        except (OSError, RuntimeError):
-            return
-        with sock:
-            sock.settimeout(None)
-            try:
+            with sock:
+                sock.settimeout(None)
                 # the first update may be the kept frame; incremental ones are new captures
                 width, height, frame = capture(sock, width, height)
                 while time.time() - active.stat().st_mtime <= IDLE_AFTER:
                     width, height, frame = capture(sock, width, height, frame)
                     fresh.touch()
                     time.sleep(0.2)
-            except (OSError, RuntimeError):
-                return
+        except (OSError, RuntimeError):
+            # retry until the session ends; one failure must not leave later screenshots stale
+            time.sleep(1)
 
 
 def wake(directory, wait):
