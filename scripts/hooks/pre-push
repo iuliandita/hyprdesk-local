@@ -1,0 +1,15 @@
+#!/bin/sh
+# Refuse to push the private branch anywhere except the remote named "forgejo".
+set -eu
+remote_name=$1
+
+while read -r local_ref _local_sha remote_ref _remote_sha; do
+	case "$local_ref $remote_ref" in
+	*refs/heads/private*)
+		if [ "$remote_name" != "forgejo" ]; then
+			echo "pre-push: refusing to push the private branch to '$remote_name'" >&2
+			exit 1
+		fi
+		;;
+	esac
+done
