@@ -21,7 +21,8 @@ base_file="$(git rev-parse --git-dir)/private-sync-base"
 base=$(cat "$base_file" 2>/dev/null || true)
 
 index=$(mktemp)
-trap 'rm -f "$index"' EXIT
+extract=$(mktemp -d)
+trap 'rm -rf "$index" "$extract"' EXIT
 rm -f "$index"
 
 local_tree() {
@@ -31,7 +32,8 @@ local_tree() {
 		if [[ -e $p || -L $p ]]; then existing+=("$p"); fi
 	done
 	if ((${#existing[@]})); then
-		GIT_INDEX_FILE=$index git add -f -- "${existing[@]}"
+		# errexit does not reach into $(...), so fail the substitution explicitly
+		GIT_INDEX_FILE=$index git add -f -- "${existing[@]}" || return
 	fi
 	GIT_INDEX_FILE=$index git write-tree
 }
@@ -54,8 +56,15 @@ if [[ ${1:-} == --pull ]]; then
 			exit 1
 		fi
 	fi
-	for p in "${paths[@]}"; do rm -rf -- "$p"; done
-	git archive "$remote_head" | tar -x -f -
+	# extract first, then replace only the allowlisted paths
+	git archive "$remote_head" | tar -x -f - -C "$extract"
+	for p in "${paths[@]}"; do
+		rm -rf -- "$p"
+		if [[ -e $extract/$p || -L $extract/$p ]]; then
+			mkdir -p -- "$(dirname -- "$p")"
+			mv -- "$extract/$p" "$p"
+		fi
+	done
 	echo "$remote_head" >"$base_file"
 	echo "sync-private: pulled ${remote_head:0:12}"
 	exit 0
