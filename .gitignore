@@ -1,0 +1,15 @@
+# local-only context; synced to the private forge branch by scripts/sync-private.sh
+/AGENTS.md
+/CLAUDE.md
+/AGENTS.local.md
+/CLAUDE.local.md
+/ROADMAP.md
+/.claude/
+/.handoff/
+docs/local/
+
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.pytest_cache/
