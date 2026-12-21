@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>hyprdesk-local click target</title>
+<style>
+html, body { margin: 0; height: 100%; font: 24px sans-serif; background: #1d2433; color: #f4f4f4; }
+body { display: grid; place-items: center; }
+button { font: inherit; padding: 1.5em 3em; border: 0; border-radius: 0.5em; background: #3b82f6; color: #fff; }
+</style>
+<div>
+  <p>Clicks: <strong id="clicks">0</strong></p>
+  <p>Last key: <strong id="key">none</strong></p>
+  <button id="target" type="button">Click me</button>
+</div>
+<script>
+let clicks = 0;
+document.getElementById('target').addEventListener('click', () => {
+  document.getElementById('clicks').textContent = String(++clicks);
+});
+addEventListener('keydown', e => { document.getElementById('key').textContent = e.key; });
+</script>
