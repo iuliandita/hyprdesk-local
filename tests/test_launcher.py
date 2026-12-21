@@ -31,7 +31,9 @@ def test_session_config(tmp_path, monkeypatch):
     launcher.session_config(directory, "secret")
     assert directory.stat().st_mode & 0o777 == 0o700
     assert (directory / "config").stat().st_mode & 0o777 == 0o600
-    assert "allow_broken_crypto" not in (directory / "config").read_text()
+    assert (directory / "config").read_text() == ""
+    assert (directory / "tokens").stat().st_mode & 0o777 == 0o600
+    assert (directory / "tokens").read_text() == f"secret: unix_socket:{directory / 'vnc.sock'}\n"
 
 
 @pytest.mark.parametrize("allow", [True, False])
@@ -41,6 +43,10 @@ def test_commands(tmp_path, allow):
     assert args[1] == "127.0.0.1:1234"
     assert args[-2:] == ["--auth-source", "http://127.0.0.1:1234"]
     assert "ExpectOrigin" in args
+    assert "ReadOnlyTokenFile" in args
+    assert str(tmp_path / "tokens") in args
+    assert "secret" not in args
+    assert "--unix-target" not in args
 
 
 def test_root(monkeypatch):

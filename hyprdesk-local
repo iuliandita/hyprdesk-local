@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -42,8 +44,10 @@ def websockify_args(directory, port):
         address,
         "--web",
         str(directory / "web"),
-        "--unix-target",
-        str(directory / "vnc.sock"),
+        "--token-plugin",
+        "ReadOnlyTokenFile",
+        "--token-source",
+        str(directory / "tokens"),
         "--auth-plugin",
         "ExpectOrigin",
         "--auth-source",
@@ -51,13 +55,14 @@ def websockify_args(directory, port):
     ]
 
 
-def session_config(directory, password):
-    path = directory / "config"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as config:
-        config.write(
-            f"enable_auth=true\nrelax_encryption=true\nusername=hyprdesk\npassword={password}\n"
-        )
+def session_config(directory, token):
+    for name, content in (
+        ("config", ""),
+        ("tokens", f"{token}: unix_socket:{directory / 'vnc.sock'}\n"),
+    ):
+        fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as file:
+            file.write(content)
 
 
 def free_port():
@@ -79,6 +84,14 @@ def stop(processes):
             process.wait()
 
 
+def relay_websockify_errors(stream, token):
+    for line in stream:
+        line = line.replace(token, "[redacted]")
+        line = re.sub(r"token=[^\s&'\"]*", "token=[redacted]", line)
+        sys.stderr.write(line.replace("token=", "token: "))
+        sys.stderr.flush()
+
+
 def share(args, novnc):
     names = [m["name"] for m in outputs()]
     if args.output not in names:
@@ -96,6 +109,7 @@ def share(args, novnc):
     processes = []
     stopped = False
     old_handlers = {}
+    log_thread = None
 
     def handle_stop(signum, frame):
         nonlocal stopped
@@ -104,8 +118,8 @@ def share(args, novnc):
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             old_handlers[sig] = signal.signal(sig, handle_stop)
-        password = secrets.token_urlsafe(24)
-        session_config(directory, password)
+        token = secrets.token_urlsafe(32)
+        session_config(directory, token)
         web = directory / "web"
         web.mkdir()
         shutil.copyfile(Path(__file__).resolve().parent / "web/index.html", web / "index.html")
@@ -119,9 +133,15 @@ def share(args, novnc):
             if processes[0].poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("wayvnc failed to create its socket")
             time.sleep(0.05)
-        processes.append(subprocess.Popen(websockify_args(directory, port)))
+        processes.append(
+            subprocess.Popen(websockify_args(directory, port), stderr=subprocess.PIPE, text=True)
+        )
+        log_thread = threading.Thread(
+            target=relay_websockify_errors, args=(processes[-1].stderr, token), daemon=True
+        )
+        log_thread.start()
         print(
-            f"http://127.0.0.1:{port}/#u=hyprdesk&p={password}&view_only={int(not args.allow_input)}",
+            f"http://127.0.0.1:{port}/#t={token}&view_only={int(not args.allow_input)}",
             flush=True,
         )
         while not stopped:
@@ -131,6 +151,8 @@ def share(args, novnc):
         return 0
     finally:
         stop(processes)
+        if log_thread is not None:
+            log_thread.join()
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
         shutil.rmtree(directory)
