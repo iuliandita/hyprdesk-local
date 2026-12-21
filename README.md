@@ -6,7 +6,7 @@ An on-demand, localhost-only desktop session launcher for Hyprland using [WayVNC
 
 ## What it does
 
-- Shares exactly one Hyprland output, chosen by name. There is no default output.
+- Shares exactly one Hyprland output, chosen by name. There is no default output. If that output goes away, the session stops instead of falling back to another one. Viewers cannot resize it.
 - Runs in the foreground and listens only on `127.0.0.1`. No root, autostart, or LAN exposure.
 - Starts view-only. Mouse and keyboard input need `--allow-input` plus a typed confirmation.
 - Requires a random per-session token and checks the browser's Origin header.

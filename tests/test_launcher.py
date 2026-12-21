@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -38,7 +39,9 @@ def test_session_config(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("allow", [True, False])
 def test_commands(tmp_path, allow):
-    assert ("-d" in launcher.wayvnc_args(tmp_path, "test", allow)) is not allow
+    wayvnc = launcher.wayvnc_args(tmp_path, "test", allow)
+    assert ("-d" in wayvnc) is not allow
+    assert "--disable-resizing" in wayvnc
     args = launcher.websockify_args(tmp_path, 1234)
     assert args[1] == "127.0.0.1:1234"
     assert args[-2:] == ["--auth-source", "http://127.0.0.1:1234"]
@@ -66,5 +69,30 @@ def test_cleanup_on_start_failure(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(launcher.subprocess, "Popen", Mock(side_effect=OSError("failure")))
     with pytest.raises(OSError):
-        launcher.share(SimpleNamespace(output="test", allow_input=False, port=1234), tmp_path)
+        launcher.share(SimpleNamespace(output="test", allow_input=False, port=None), tmp_path)
     assert not list(tmp_path.glob("hyprdesk.*"))
+
+
+def test_output_removed_event():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        stream = (
+            b'{"code":0,"id":"hyprdesk"}{"method":"output-removed","params":{"name":"other"}}\n'
+            b'{"method":"output-removed","params":{"name":"te'
+        )
+        theirs.sendall(stream)
+        messages = launcher.read_messages(ours)
+        assert next(messages)["code"] == 0
+        lost = Mock()
+        theirs.sendall(b'st"}}')
+        theirs.close()
+        launcher.watch_output(messages, "test", lost)
+        lost.assert_called_once()
+
+
+def test_busy_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        with pytest.raises(ValueError, match="in use"):
+            launcher.free_port(sock.getsockname()[1])
