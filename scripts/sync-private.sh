@@ -32,17 +32,21 @@ fi
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
 rm -f "$index"
-GIT_INDEX_FILE=$index git add -f -- "${existing[@]}"
-tree=$(GIT_INDEX_FILE=$index git write-tree)
 
+# Start from the remote tree so files that exist only on another host are kept.
+# Local copies win for files present here; deletions are not propagated.
 parent=()
 if git fetch -q "$remote" "$branch" 2>/dev/null; then
 	git update-ref "refs/heads/$branch" "$remote/$branch"
-	if [[ $(git rev-parse "$branch^{tree}") == "$tree" ]]; then
-		echo "sync-private: nothing changed"
-		exit 0
-	fi
+	GIT_INDEX_FILE=$index git read-tree "$branch"
 	parent=(-p "$branch")
+fi
+GIT_INDEX_FILE=$index git add -f -- "${existing[@]}"
+tree=$(GIT_INDEX_FILE=$index git write-tree)
+
+if ((${#parent[@]})) && [[ $(git rev-parse "$branch^{tree}") == "$tree" ]]; then
+	echo "sync-private: nothing changed"
+	exit 0
 fi
 
 commit=$(git commit-tree "$tree" "${parent[@]}" -m "sync private files")
