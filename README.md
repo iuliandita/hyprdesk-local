@@ -45,7 +45,8 @@ With `--allow-input`, the launcher asks you to type the output name before it st
 
 - Any process running as your user can already read your screen through Wayland and can read the session directory. This tool does not protect against your own account.
 - Anyone who sees the printed URL, or reads your terminal scrollback, can open the session until it stops.
-- The selected output may show sensitive information. Close or move private windows before you share it.
+- The selected output may show sensitive information. Close or move private windows before you share it. Bars, docks, and notifications drawn by your desktop shell are captured too.
+- With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input.
 
 ## Development
 

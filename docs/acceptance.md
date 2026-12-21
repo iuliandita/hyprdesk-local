@@ -4,8 +4,8 @@ A manual check on a real Hyprland session. Keep results, screenshots, and output
 
 ## Prepare
 
-1. Pick an output that shows nothing private, and move every other window off it.
-2. On that output, open `tests/fixtures/click-target.html` in a browser window. It counts clicks and shows the last key pressed.
+1. Pick an output that shows nothing private, and move every other window off it. Desktop shell bars, docks, and notifications on that output are captured too.
+2. On that output, open `tests/fixtures/click-target.html` in a browser window and make it fullscreen. It counts clicks and shows the last key pressed.
 3. Note the current listeners: `ss -ltnp`.
 
 ## View-only (default)
@@ -20,7 +20,7 @@ A manual check on a real Hyprland session. Keep results, screenshots, and output
 ## Input opt-in
 
 1. Run `./hyprdesk-local share --output NAME --allow-input` and type the output name when asked.
-2. Open the new URL. Click the button in the viewer: the counter on the real output increases. Press a key: the last key updates.
+2. Open the new URL. Keep the local mouse still: it shares the cursor with the viewer. Move to the button in the viewer and click it: the counter on the real output increases. Press a key: the last key updates.
 3. Press Ctrl-C.
 
 ## After stopping
