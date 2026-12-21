@@ -59,17 +59,24 @@ hyprdesk-local drag 100 200 400 200
 hyprdesk-local scroll 960 540 down --amount 5
 hyprdesk-local type 'hello, world'
 hyprdesk-local key ctrl+l Return super+1
+hyprdesk-local launch -- firefox --new-window  # start a program on the shared output's workspace
 ```
 
-Coordinates are pixels of the screenshot. Pointer and keyboard commands are refused unless the session was started with `--allow-input`. With several sessions running, pick one with `--session DIR` from the `sessions` output.
+Coordinates are 0-based pixels of the screenshot. Pointer, keyboard, and `launch` commands are refused unless the session was started with `--allow-input`. With several sessions running, pick one with `--session`, giving its directory or output name from the `sessions` output. Exit status 0 means the events were delivered.
+
+`type` and `key` go to the focused window, so they are refused unless keyboard focus is on the shared output: click a window there first. `type` accepts printable ASCII only, because WayVNC types through a US keymap and drops what it cannot produce.
+
+`launch` works with both the classic config and a Lua config (`hyprland.lua`), where `hyprctl keyword` and `hyprctl dispatch` are not available.
 
 A typical agent session:
 
 ```sh
 hyprdesk-local share --headless --allow-input --confirm headless --json > session.json &
-hyprctl dispatch exec "[workspace N silent] firefox"   # N: the new output's workspace
-hyprdesk-local screenshot shot.png                     # look, then act
+hyprdesk-local launch -- firefox
+hyprdesk-local screenshot shot.png            # look, then act
 ```
+
+When a headless session stops, Hyprland moves the windows left on its workspace to one of your monitors.
 
 To use the browser view from another machine, forward the port over SSH with the same local port, since the page checks its own origin: `ssh -L PORT:127.0.0.1:PORT HOST`.
 
@@ -86,7 +93,8 @@ To use the browser view from another machine, forward the port over SSH with the
 - Any process running as your user can already read your screen through Wayland and can read the session directory. This tool does not protect against your own account.
 - Anyone who sees the printed URL, or reads your terminal scrollback, can open the session until it stops.
 - The selected output may show sensitive information. Close or move private windows before you share it. Bars, docks, and notifications drawn by your desktop shell are captured too.
-- With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input.
+- With `--allow-input`, the remote pointer and your local mouse drive the same cursor. A remote click that does not move the pointer first lands wherever your local cursor is, which may be on another output. Leave the local mouse alone while someone else has input. After an agent clicks on a headless output, your cursor stays there until you move it back.
+- WayVNC 0.10.2 can crash when clients repeatedly hang up right after connecting. The session then stops cleanly.
 
 ## Development
 

@@ -143,3 +143,21 @@ def test_keysyms():
         0xFFC2,
         0x010020AC,
     ]
+
+
+def test_capture_ignores_repeated_size():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        size = struct.pack(">HHHHi", 0, 0, 2, 1, -223)
+        pixels = struct.pack(">HHHHi", 0, 0, 2, 1, 0) + bytes(8)
+        theirs.sendall(b"\x00\x00" + struct.pack(">H", 2) + size + pixels)
+        assert launcher.capture(ours, 2, 1)[:2] == (2, 1)
+
+
+def test_text_checks():
+    assert launcher.text_keysyms("a\n") == [[0x61], [0xFF0D]]
+    with pytest.raises(ValueError, match="ASCII"):
+        launcher.text_keysyms("caf\u00e9")
+    assert launcher.lua('say "hi" \\ there') == '"say \\"hi\\" \\\\ there"'
+    with pytest.raises(ValueError):
+        launcher.lua("a\nb")

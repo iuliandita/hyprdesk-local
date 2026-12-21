@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -19,11 +20,14 @@ from pathlib import Path
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Share one Hyprland output on localhost through WayVNC and noVNC, "
+        "and drive a running session from the command line."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    listing = commands.add_parser("outputs")
+    listing = commands.add_parser("outputs", help="list Hyprland outputs")
     listing.add_argument("--json", action="store_true", help="print one JSON object per output")
-    share = commands.add_parser("share")
+    share = commands.add_parser("share", help="start a session in the foreground")
     target = share.add_mutually_exclusive_group(required=True)
     target.add_argument("--output", help="share this existing output")
     target.add_argument(
@@ -33,8 +37,10 @@ def parse_args(argv=None):
         metavar="WxH",
         help="share a new empty output that exists only for this session (default 1920x1080)",
     )
-    share.add_argument("--port", type=int)
-    share.add_argument("--allow-input", action="store_true")
+    share.add_argument("--port", type=int, help="fixed port on 127.0.0.1 (default: a free one)")
+    share.add_argument(
+        "--allow-input", action="store_true", help="let viewers and agents send pointer and keys"
+    )
     share.add_argument(
         "--confirm",
         metavar="NAME",
@@ -58,11 +64,13 @@ def parse_args(argv=None):
     scroll.add_argument("x", type=int)
     scroll.add_argument("y", type=int)
     scroll.add_argument("direction", choices=("up", "down", "left", "right"))
-    scroll.add_argument("--amount", type=int, default=3)
-    typing = add_client(commands, "type", "type text")
+    scroll.add_argument("--amount", type=positive, default=3, help="wheel steps (default 3)")
+    typing = add_client(commands, "type", "type printable ASCII text into the focused window")
     typing.add_argument("text")
     key = add_client(commands, "key", "press keys or combos such as ctrl+l, super+Return, Escape")
     key.add_argument("combos", nargs="+")
+    launch = add_client(commands, "launch", "start a program on the shared output's workspace")
+    launch.add_argument("program", nargs="+", help="program and arguments; put -- before them")
     args = parser.parse_args(argv)
     if args.command == "share":
         if args.headless is not None and not re.fullmatch(
@@ -104,8 +112,19 @@ KEYSYMS = {
 
 def add_client(commands, name, help):
     cmd = commands.add_parser(name, help=help)
-    cmd.add_argument("--session", help="session directory, when more than one is running")
+    cmd.add_argument(
+        "--session", help="session directory or output name, when more than one is running"
+    )
+    if name not in ("screenshot", "type", "key", "launch"):
+        cmd.epilog = "coordinates are 0-based pixels of the screenshot; put -- before negatives"
     return cmd
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
 
 
 def outputs():
@@ -155,12 +174,31 @@ def hyprctl(*args):
         raise RuntimeError(f"hyprctl {' '.join(args)}: {result.stdout.strip()}")
 
 
+def lua(text):
+    if not text.isprintable() or not text.isascii():
+        raise ValueError("only printable ASCII can be passed to a Lua config")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def hyprctl_classic_or_lua(classic, lua_code):
+    # Hyprland with a Lua config (hyprland.lua) answers "unknown request" to keyword and dispatch
+    try:
+        hyprctl(*classic)
+    except RuntimeError as exc:
+        if "unknown request" not in str(exc):
+            raise
+        hyprctl("eval", lua_code)
+
+
 def create_headless(size):
     name = f"HYPRDESK-{secrets.token_hex(3).upper()}"
     hyprctl("output", "create", "headless", name)
     try:
         # scale 1 so viewers and agents get the full size rather than a HiDPI half
-        hyprctl("keyword", "monitor", f"{name},{size}@60,auto,1")
+        hyprctl_classic_or_lua(
+            ("keyword", "monitor", f"{name},{size}@60,auto,1"),
+            f'hl.monitor({{output = "{name}", mode = "{size}@60", position = "auto", scale = 1}})',
+        )
         deadline = time.monotonic() + 5
         while not any(
             m["name"] == name and f"{m['width']}x{m['height']}" == size for m in outputs()
@@ -394,11 +432,13 @@ def sessions():
     return found
 
 
-def find_session(path):
-    if path:
-        directory = Path(path)
-        return {**json.loads((directory / "session.json").read_text()), "session": str(directory)}
+def find_session(choice):
     found = sessions()
+    if choice:
+        for session in found:
+            if choice in (session["session"], session["output"]):
+                return session
+        raise ValueError(f"no running session matches {choice!r}; see the sessions command")
     if not found:
         raise ValueError("no running session; start one with share")
     if len(found) > 1:
@@ -464,7 +504,9 @@ def capture(sock, width, height):
             if encoding in (-223, -308):
                 if encoding == -308:
                     recv_exact(sock, 3 + 16 * recv_exact(sock, 1)[0])
-                width, height, resized = w, h, True
+                # wayvnc repeats the current size in every full update; only a change counts
+                if (w, h) != (width, height):
+                    width, height, resized = w, h, True
             elif encoding == 0:
                 data = recv_exact(sock, w * h * 4)
                 if resized or x + w > width or y + h > height:
@@ -511,6 +553,38 @@ def keysym(name):
     raise ValueError(f"unknown key {name!r}")
 
 
+def text_keysyms(text):
+    bad = sorted({c for c in text if not (" " <= c <= "~" or c in "\n\t")})
+    if bad:
+        # wayvnc types through a US keymap and silently drops what it cannot produce
+        raise ValueError(f"type supports printable ASCII only; not: {''.join(bad)!r}")
+    return [[keysym(char)] for char in text]
+
+
+def keyboard_on(output):
+    window = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True))
+    if not window:
+        return False
+    names = {m["id"]: m["name"] for m in outputs()}
+    return names.get(window.get("monitor")) == output
+
+
+def workspace_of(output):
+    for monitor in outputs():
+        if monitor["name"] == output:
+            return monitor["activeWorkspace"]["id"]
+    raise ValueError(f"output {output} is gone")
+
+
+def launch_program(output, program):
+    command = shlex.join(program)
+    workspace = workspace_of(output)
+    hyprctl_classic_or_lua(
+        ("dispatch", "exec", f"[workspace {workspace} silent] {command}"),
+        f"hl.exec_cmd({lua(command)}, {{workspace = {lua(f'{workspace} silent')}}})",
+    )
+
+
 def pointer(sock, x, y, mask=0):
     sock.sendall(struct.pack(">BBHH", 5, mask, x, y))
 
@@ -526,18 +600,31 @@ def client(args):
     session = find_session(args.session)
     if args.command != "screenshot" and not session["input"]:
         raise ValueError("this session is view-only; start it with --allow-input")
+    if args.command == "launch":
+        launch_program(session["output"], args.program)
+        return 0
     if args.command == "key":
         symbols = [[keysym(part) for part in combo.split("+")] for combo in args.combos]
     elif args.command == "type":
-        symbols = [[keysym(char)] for char in args.text]
+        symbols = text_keysyms(args.text)
+    if args.command in ("type", "key") and not keyboard_on(session["output"]):
+        # keys go to whatever window has focus, which could be on another monitor
+        raise ValueError(
+            f"keyboard focus is not on {session['output']}; click a window there first"
+        )
     sock, width, height = rfb_connect(session["session"])
     with sock:
         names = ("x", "y", "x1", "y1", "x2", "y2")
         points = [getattr(args, n) for n in names if hasattr(args, n)]
         for x, y in zip(points[0::2], points[1::2]):
             if not (0 <= x < width and 0 <= y < height):
+                # wayvnc 0.10 can crash when clients repeatedly hang up right after the
+                # handshake, so finish one round trip before refusing
+                capture(sock, width, height)
                 raise ValueError(f"point {x},{y} is outside the {width}x{height} screen")
         if args.command == "screenshot":
+            # the first update on a new connection can be the frame cached for the last client
+            width, height, _ = capture(sock, width, height)
             width, height, frame = capture(sock, width, height)
             data = png(width, height, frame)
             if args.file == "-":
@@ -549,12 +636,17 @@ def client(args):
         if args.command in ("move", "click", "scroll"):
             pointer(sock, args.x, args.y)
         if args.command == "click":
-            for _ in range(2 if args.double else 1):
+            for i in range(2 if args.double else 1):
+                if i:
+                    time.sleep(0.05)
+                # without a pause the press and release merge and the click is lost
                 pointer(sock, args.x, args.y, BUTTONS[args.button])
+                time.sleep(0.03)
                 pointer(sock, args.x, args.y)
         elif args.command == "scroll":
             for _ in range(args.amount):
                 pointer(sock, args.x, args.y, WHEEL[args.direction])
+                time.sleep(0.03)
                 pointer(sock, args.x, args.y)
         elif args.command == "drag":
             pointer(sock, args.x1, args.y1)
