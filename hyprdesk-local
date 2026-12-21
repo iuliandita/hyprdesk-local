@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -198,14 +199,15 @@ def lua(text):
 
 
 def hyprctl_classic_or_lua(classic, lua_code):
-    # with a Lua config (hyprland.lua), keyword answers "unknown request" and dispatch is run
-    # as hl.dispatch(...), so the classic syntax fails pointing at Lua
+    # with a Lua config (hyprland.lua) keyword is an unknown request and dispatch is run as
+    # hl.dispatch(...), so the classic syntax fails; the error text varies between releases
     try:
         hyprctl(*classic)
-    except RuntimeError as exc:
-        if not any(sign in str(exc) for sign in ("unknown request", "dispatch in lua")):
-            raise
-        hyprctl("eval", lua_code)
+    except RuntimeError as classic_error:
+        try:
+            hyprctl("eval", lua_code)
+        except RuntimeError as lua_error:
+            raise RuntimeError(f"{classic_error}; Lua form: {lua_error}") from None
 
 
 def create_headless(size):
@@ -248,7 +250,14 @@ def refocus(name):
 
 
 def remove_headless(name):
-    subprocess.run(["hyprctl", "output", "remove", name], capture_output=True, check=False)
+    try:
+        hyprctl("output", "remove", name)
+    except (OSError, RuntimeError) as exc:
+        print(
+            f"hyprdesk-local: could not remove {name} ({exc}); "
+            f"remove it with: hyprctl output remove {name}",
+            file=sys.stderr,
+        )
 
 
 def free_port(port=0):
@@ -411,6 +420,9 @@ def share(args, novnc):
         threading.Thread(
             target=watch_output, args=(messages, output, handle_output_lost), daemon=True
         ).start()
+        # a removal before the subscription would go unnoticed
+        if output not in {m["name"] for m in outputs()}:
+            raise RuntimeError(f"output {output} went away while the session started")
         (directory / "active").touch()
         threading.Thread(target=keep_fresh, args=(directory,), daemon=True).start()
         processes.append(
@@ -433,7 +445,13 @@ def share(args, novnc):
                 raise RuntimeError("websockify failed to listen")
             time.sleep(0.05)
         url = f"http://127.0.0.1:{port}/#t={token}&view_only={int(not args.allow_input)}"
-        session = {"output": output, "port": port, "input": args.allow_input, "pid": os.getpid()}
+        session = {
+            "output": output,
+            "port": port,
+            "input": args.allow_input,
+            "pid": os.getpid(),
+            "instance": os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"),
+        }
         write_private(directory / "session.json", json.dumps(session) + "\n")
         if args.json:
             print(json.dumps({"url": url, **session, "session": str(directory)}), flush=True)
@@ -455,7 +473,10 @@ def share(args, novnc):
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
         if created is not None:
-            had_focus = focused_output() == created
+            try:
+                had_focus = focused_output() == created
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                had_focus = True
             remove_headless(created)
             if had_focus:
                 refocus(focused)
@@ -530,6 +551,10 @@ def rfb_connect(directory):
 def capture(sock, width, height, frame=None):
     # with a frame, ask only for what changed since it and update it in place
     sock.sendall(struct.pack(">BBHHHH", 3, frame is not None, 0, 0, width, height))
+    return receive(sock, width, height, frame)
+
+
+def receive(sock, width, height, frame=None):
     if frame is None or len(frame) != width * height * 4:
         frame = bytearray(width * height * 4)
     while True:
@@ -581,9 +606,16 @@ def keep_fresh(directory):
                 # the first update may be the kept frame; incremental ones are new captures
                 width, height, frame = capture(sock, width, height)
                 while time.time() - active.stat().st_mtime <= IDLE_AFTER:
-                    width, height, frame = capture(sock, width, height, frame)
-                    fresh.touch()
-                    time.sleep(0.2)
+                    sock.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, width, height))
+                    # an incremental update only comes once the screen changes, so keep
+                    # checking for idleness while a still screen leaves it pending
+                    while not select.select([sock], [], [], 1)[0]:
+                        if time.time() - active.stat().st_mtime > IDLE_AFTER:
+                            break
+                    else:
+                        width, height, frame = receive(sock, width, height, frame)
+                        fresh.touch()
+                        time.sleep(0.2)
         except (OSError, RuntimeError):
             # retry until the session ends; one failure must not leave later screenshots stale
             time.sleep(1)
@@ -675,19 +707,20 @@ def launch_program(output, program, timeout):
         f"hl.exec_cmd({lua(command)}, {{workspace = {lua(f'{workspace} silent')}}})",
     )
     deadline = time.monotonic() + timeout
+    elsewhere = []
     while time.monotonic() < deadline:
         new = [c for c in clients() if c["address"] not in before]
-        if new:
-            window = new[0]
-            info = {k: window.get(k) for k in ("address", "class", "title", "pid")}
-            if window["workspace"]["id"] != workspace:
-                raise RuntimeError(
-                    f"window {window['address']} opened on workspace "
-                    f"{window['workspace']['id']}, not on {output}"
-                )
+        # other programs may open windows meanwhile; only one on the target workspace counts
+        here = [c for c in new if c["workspace"]["id"] == workspace]
+        if here:
+            info = {k: here[0].get(k) for k in ("address", "class", "title", "pid")}
             print(json.dumps({**info, "workspace": workspace}))
             return
+        elsewhere = new
         time.sleep(0.1)
+    if elsewhere:
+        found = ", ".join(f"{c['address']} on workspace {c['workspace']['id']}" for c in elsewhere)
+        raise RuntimeError(f"no new window on {output} within {timeout} s; new elsewhere: {found}")
     raise RuntimeError(f"no window appeared within {timeout} s; the program may still start")
 
 
@@ -704,6 +737,9 @@ def press(sock, symbols):
 
 def client(args):
     session = find_session(args.session)
+    if session.get("instance"):
+        # hyprctl must reach the Hyprland that owns the shared output, not another one
+        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = session["instance"]
     if args.command != "screenshot" and not session["input"]:
         raise ValueError("this session is view-only; start it with --allow-input")
     wake(session["session"], wait=args.command == "screenshot")
@@ -714,11 +750,11 @@ def client(args):
         symbols = [[keysym(part) for part in combo.split("+")] for combo in args.combos]
     elif args.command == "type":
         symbols = text_keysyms(args.text)
-    if args.command in ("type", "key") and not keyboard_on(session["output"]):
-        # keys go to whatever window has focus, which could be on another monitor
-        raise ValueError(
-            f"keyboard focus is not on {session['output']}; click a window there first"
-        )
+    keys = args.command in ("type", "key")
+    # keys go to whatever window has focus, which could be on another monitor
+    unfocused = f"keyboard focus is not on {session['output']}; click a window there first"
+    if keys and not keyboard_on(session["output"]):
+        raise ValueError(unfocused)
     sock, width, height = rfb_connect(session["session"])
     with sock:
         names = ("x", "y", "x1", "y1", "x2", "y2")
@@ -764,8 +800,12 @@ def client(args):
                 pointer(sock, x, y, 1)
                 time.sleep(0.01)
             pointer(sock, args.x2, args.y2)
-        elif args.command in ("type", "key"):
-            for group in symbols:
+        elif keys:
+            # focus can move while connecting or between combos; check again right before
+            for i, group in enumerate(symbols):
+                if (i == 0 or args.command == "key") and not keyboard_on(session["output"]):
+                    capture(sock, width, height)
+                    raise ValueError(unfocused)
                 press(sock, group)
         # a round trip makes sure the server read every event before the socket closes
         capture(sock, width, height)

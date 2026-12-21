@@ -165,21 +165,28 @@ def test_text_checks():
 
 
 @pytest.mark.parametrize(
-    ("returncode", "stdout"),
-    [(0, "unknown request"), (7, "error: dispatch in lua is a shorthand for hl.dispatch(...)")],
+    ("returncode", "stdout", "lua_works"),
+    [
+        (0, "unknown request", True),
+        (7, "error: dispatch in lua is a shorthand for hl.dispatch(...)", True),
+        (1, "some other wording", False),
+    ],
 )
-def test_lua_fallback(monkeypatch, returncode, stdout):
+def test_lua_fallback(monkeypatch, returncode, stdout, lua_works):
     calls = []
 
     def run(argv, **kwargs):
         calls.append(argv[1])
-        failed = argv[1] != "eval"
-        return SimpleNamespace(
-            returncode=returncode if failed else 0, stdout=stdout if failed else "", stderr=""
-        )
+        if argv[1] == "eval" and lua_works:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
-    launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
+    if lua_works:
+        launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
+    else:
+        with pytest.raises(RuntimeError, match="Lua form"):
+            launcher.hyprctl_classic_or_lua(("dispatch", "exec", "x"), "hl.exec_cmd('x')")
     assert calls == ["dispatch", "eval"]
 
 
